@@ -125,6 +125,7 @@ export async function runAudit({
     }
 
     results.logs = {
+      ...(session.lastResponse?.tampering ? { scriptTampering: session.lastResponse.tampering } : {}),
       errors: session.logs.errors,
       consoleErrors: session.logs.console.filter((c) => c.type === 'error'),
       failedRequests: session.logs.network.filter((n) => n.failure || (n.status && n.status >= 400)),
@@ -174,6 +175,8 @@ export function summarize(results, errors = {}) {
     diffPercentage: results.visual?.diffPercentage ?? null,
     jsErrors: results.logs?.errors?.length ?? 0,
     failedRequests: results.logs?.failedRequests?.length ?? 0,
+    /* Только явные метки WAF и фильтров: пустой inline-скрипт сам по себе не дефект. */
+    scriptTampering: results.logs?.scriptTampering?.markers?.length ? results.logs.scriptTampering.markers.map((m) => m.kind) : null,
     navigationTimedOut: results.navigation?.navigationTimedOut ?? false,
     checkErrors: Object.keys(errors),
   };
@@ -218,5 +221,6 @@ function problemsOf(s) {
   if (s.jsErrors) problems.push(`ошибок JS: ${s.jsErrors}`);
   if (s.failedRequests) problems.push(`неудачных запросов: ${s.failedRequests}`);
   if (s.navigationTimedOut) problems.push('страница не догрузилась до конца');
+  if (s.scriptTampering) problems.push(`сервер вырезал код из HTML: ${s.scriptTampering.join(', ')} (results.logs.scriptTampering)`);
   return problems;
 }

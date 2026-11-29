@@ -21,6 +21,8 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { getProfile, saveEphemeralProfile } from './browser/profiles.js';
 import { usageLog, usageLogged, sessionFields } from './usage/log.js';
+import { withClient } from './browser/client.js';
+import { expiryWarning, peekSession } from './browser/pool.js';
 
 /**
  * Строка журнала на каждый вызов: имя, длительность, куча до и после.
@@ -163,6 +165,7 @@ const READ_ONLY = [
   'matched_rules',
   'element_layers',
   'page_snapshot',
+  'page_find',
   'page_logs',
   'a11y_axe',
   'a11y_pa11y',
@@ -254,16 +257,36 @@ export function installProtocolPatches(mcp, { toolset = null, standVersion = nul
 
   if (originalCall) {
     server.setRequestHandler(CallToolRequestSchema, (request, extra) =>
-      usageLogged(ctx, request, extra, () => logged(request, () => foldLegacyConditions(request, extra, originalCall)), {
-        log,
-        legacyKeys: legacyKeysOf(request),
-      }),
+      withClient(extra?.sessionId, async () =>
+        withExpiry(
+          request,
+          await usageLogged(ctx, request, extra, () => logged(request, () => foldLegacyConditions(request, extra, originalCall)), {
+            log,
+            legacyKeys: legacyKeysOf(request),
+          }),
+        ),
+      ),
     );
   }
 
   installUsageHooks(server, handlers, ctx, log);
 
   return { patched: Boolean(originalList && originalCall) };
+}
+
+/**
+ * Пометка «сессия скоро закроется» в ответ любого инструмента с sessionId.
+ *
+ * Здесь, а не в инструментах: их сорок, и пометку должен видеть каждый вызов в последние
+ * минуты жизни сессии, а не только тот, кто догадался спросить browser_sessions.
+ */
+export function withExpiry(request, result) {
+  const id = request?.params?.arguments?.sessionId;
+  if (!id || !result || result.isError || !Array.isArray(result.content)) return result;
+  const session = peekSession(id);
+  const warning = session ? expiryWarning(session) : null;
+  if (!warning) return result;
+  return { ...result, content: [...result.content, { type: 'text', text: JSON.stringify(warning) }] };
 }
 
 /**

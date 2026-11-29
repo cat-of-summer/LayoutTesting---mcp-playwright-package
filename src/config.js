@@ -59,6 +59,9 @@ export const CONFIG = {
   /* Сессия с keepAlive: простой её не закрывает, а предельный возраст длиннее рабочего дня
      вёрстки. Пока агент пишет код, он не трогает браузер по полчаса и больше. */
   sessionKeepAliveMaxMs: Number(process.env.LT_SESSION_KEEPALIVE_MAX_MS || 8 * 60 * 60 * 1000),
+  /* Окно активности: к сессии обращались за это время — её не закрывают по возрасту и не
+     вытесняют под новую. Ноль — старое поведение: возраст от создания, вытеснение по LRU. */
+  sessionActiveMs: Number(process.env.LT_SESSION_ACTIVE_MS ?? 10 * 60 * 1000),
   sessionSweepMs: Number(process.env.LT_SESSION_SWEEP_MS || 60 * 1000),
   defaultTimeout: Number(process.env.DEFAULT_TIMEOUT || 30000),
   /** Порог расхождения визуальной регрессии в процентах пикселей. */

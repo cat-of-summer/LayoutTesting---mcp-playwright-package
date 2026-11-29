@@ -109,7 +109,7 @@ const options = { skip: enabled ? false : 'нужен LT_FULL_TESTS=1 и пол�
  * бюджетом не закреплено намеренно: это производная от состава групп, и её сторожит
  * selection.test.js, который следит за составом, а не за размером.
  */
-const BUDGET = { total: 84500, perToolSchema: 2700, tools: 68 };
+const BUDGET = { total: 87000, perToolSchema: 2700, tools: 69 };
 
 /*
  * Инструменты, где схема кратно тяжелее описания, и это не дефект.

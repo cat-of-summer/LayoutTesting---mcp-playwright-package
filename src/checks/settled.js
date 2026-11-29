@@ -526,3 +526,59 @@ export function likelyDefects(entries = []) {
   }
   return [...found.values()];
 }
+
+/**
+ * Следы вмешательства в скрипты в исходном HTML: WAF или фильтр вырезал код, и страница не
+ * работает, хотя JS-ошибок нет.
+ *
+ * Отзыв с 3abey: Битрикс-WAF заменил inline-скрипт вкладок на <!-- deleted by bitrix WAF -->,
+ * вкладки молчали, консоль была чистой, а нашлось это только сравнением сырого HTML через curl.
+ * Смотрится тело ответа сервера, а не DOM: после исполнения JS следов может уже не быть.
+ */
+const TAMPER_MARKERS = [
+  { kind: 'bitrix-waf', test: /deleted by bitrix WAF/gi, why: 'проактивная защита Битрикса вырезала фрагмент (часто — inline-скрипт)' },
+  { kind: 'xss-filter', test: /<script\b[^>]*>\s*\[removed\][\s\S]*?<\/script>|\[removed\]\s*<\/script>/gi, why: 'XSS-фильтр (CodeIgniter и подобные) заменил код на [removed]' },
+  { kind: 'mod-security', test: /<!--[^>]{0,80}(mod_security|modsecurity)[^>]{0,80}-->/gi, why: 'фильтр веб-сервера оставил метку на месте вырезанного' },
+];
+
+const JS_TYPES = /^(|text\/javascript|application\/javascript|module|text\/ecmascript)$/i;
+
+export function scriptTampering(html) {
+  const text = String(html ?? '');
+  if (!text) return null;
+  const markers = [];
+  for (const marker of TAMPER_MARKERS) {
+    const hits = [...text.matchAll(marker.test)];
+    if (!hits.length) continue;
+    const at = hits[0].index;
+    markers.push({
+      kind: marker.kind,
+      count: hits.length,
+      why: marker.why,
+      sample: text.slice(Math.max(0, at - 80), at + hits[0][0].length + 40).replace(/\s+/g, ' ').trim().slice(0, 200),
+    });
+  }
+  /* Пустые inline-скрипты и скрипты, где вместо кода — короткий комментарий-метка. Старый
+     приём <!-- код //--> не в счёт: внутри комментария там код со скобками и точками с запятой. */
+  const suspicious = [];
+  for (const m of text.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+    const attrs = m[1];
+    if (/\bsrc\s*=/i.test(attrs)) continue;
+    const type = /\btype\s*=\s*["']?([^"'\s>]+)/i.exec(attrs)?.[1] ?? '';
+    if (!JS_TYPES.test(type)) continue;
+    const body = m[2].trim();
+    const comment = /^<!--([\s\S]*?)-->$/.exec(body);
+    const empty = body === '';
+    const marker = comment && comment[1].trim().length < 120 && !/[;(){}=]/.test(comment[1]);
+    if (!empty && !marker) continue;
+    suspicious.push({ kind: empty ? 'empty' : 'commented', sample: m[0].replace(/\s+/g, ' ').slice(0, 160) });
+  }
+  if (!markers.length && !suspicious.length) return null;
+  return {
+    ...(markers.length ? { markers } : {}),
+    ...(suspicious.length ? { emptyInlineScripts: suspicious.length, samples: suspicious.slice(0, 3) } : {}),
+    note: markers.length
+      ? 'В исходном HTML следы вырезанного кода: страница может не работать без единой ошибки в консоли. Источник — защита на сервере (WAF), а не вёрстка.'
+      : 'Inline-скрипты без кода в исходном HTML: если на странице что-то не работает без ошибок в консоли — проверьте, не вырезает ли их сервер или фильтр.',
+  };
+}

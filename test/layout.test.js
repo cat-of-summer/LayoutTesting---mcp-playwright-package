@@ -279,7 +279,8 @@ test('повторный переход на тот же адрес идёт м�
   let cssHits = 0;
   const srv = http.createServer((req, res) => {
     if (req.url.startsWith('/app.css')) {
-      cssHits += 1;
+      /* Сверка свежести ассетов (assets-check.js) качает файл сама — это не запрос страницы. */
+      if (!req.headers['x-lt-check']) cssHits += 1;
       res.writeHead(200, { 'Content-Type': 'text/css', 'Cache-Control': 'max-age=3600' });
       res.end('p{color:red}');
       return;

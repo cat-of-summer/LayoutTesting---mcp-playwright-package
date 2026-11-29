@@ -87,7 +87,10 @@ export const STATE_ACTIONS = ['click', 'fill', 'type', 'press', 'hover', 'scroll
  * Полный список browser_act. tap, down, up и drag появились по отзыву с проверки игр: касания,
  * зажатая клавиша и перетаскивание по canvas делались скриптами Playwright в обход стенда.
  */
-export const ACTIONS = [...STATE_ACTIONS, 'tap', 'down', 'up', 'drag'];
+export const ACTIONS = [...STATE_ACTIONS, 'tap', 'down', 'up', 'drag', 'move'];
+
+/** Кнопки мыши для down и up. */
+export const BUTTONS = ['left', 'right', 'middle'];
 
 /*
  * Привычные имена из других инструментов. { action: 'key', value: 'Escape' } — ошибка enum, и
@@ -112,9 +115,9 @@ const SYNONYMS = {
   capture: 'screenshot',
 };
 const ELSEWHERE = {
-  goto: 'переход — отдельным вызовом browser_goto',
-  navigate: 'переход — отдельным вызовом browser_goto',
-  reload: 'перезагрузка — browser_goto на тот же адрес',
+  goto: 'переход — browser_goto или шаг goto в steps',
+  navigate: 'переход — browser_goto или шаг goto в steps',
+  reload: 'перезагрузка — browser_goto на тот же адрес или шаг reload в steps',
 };
 
 function distance(a, b) {
@@ -163,7 +166,7 @@ export async function perform(session, step = {}) {
   }
 }
 
-async function run(session, { action, selector, value, files, x, y, to, duration, timeout, force, expression } = {}) {
+async function run(session, { action, selector, value, files, x, y, to, duration, timeout, force, expression, button } = {}) {
   const { page } = session;
   const wait = timeout === undefined ? {} : { timeout };
 
@@ -203,11 +206,17 @@ async function run(session, { action, selector, value, files, x, y, to, duration
     }
     case 'down':
     case 'up': {
-      if (!value) throw new Error(`Для ${action} нужна клавиша в value: ArrowLeft, Space, Shift.`);
+      /* Клавиша — value; кнопка мыши (или палец в touch-сессии) — button либо точка без value.
+         Зажатая ЛКМ переживает следующие шаги пакета: кадры, паузы, move — до up. */
+      if (button || (!value && (target || hasPoint(x, y)))) return pointerHold(session, action, target, { selector, x, y, button, wait });
+      if (!value) throw new Error(`Для ${action} нужна клавиша в value (ArrowLeft, Space, Shift) или button: left — кнопка мыши.`);
       if (target) await target.focus(wait);
       await (action === 'down' ? page.keyboard.down(value) : page.keyboard.up(value));
+      held(session).keys[action === 'down' ? 'add' : 'delete'](value);
       return { action, key: value };
     }
+    case 'move':
+      return pointerMove(session, target, { selector, x, y, duration, wait });
     case 'wait': {
       /* Условие страницы: «пока в Layers не появятся строки», «пока не уйдёт спиннер». Раньше
          вместо него ставили паузу наугад — двенадцать секунд на каждое открытие Figma. */
@@ -241,12 +250,22 @@ async function run(session, { action, selector, value, files, x, y, to, duration
     case 'click': {
       if (!target) {
         if (!x && !y) throw new Error('Для click без selector нужны координаты x и y.');
+        /* По координатам клик уходит в то, что там лежит, — назвать это в ответе. */
+        const hit = await hitAt(page, null, { x, y });
         await page.mouse.click(x, y);
-        return { action, at: { x, y } };
+        session.pointer = { x, y };
+        return { action, at: { x, y }, ...(hit?.hit ? { hit: hit.hit } : {}) };
       }
       /* x и y при селекторе — точка внутри элемента от его левого верхнего угла: кнопка
          «Начать» нарисована на canvas, и другого способа попасть по ней нет. */
       const position = hasPoint(x, y) ? { position: { x: x ?? 0, y: y ?? 0 } } : {};
+      /*
+       * Что лежит в точке клика, до клика. Отзыв с 3abey: click по кнопке оформления заказа
+       * открыл виджет чата поверх неё, шаг ответил ok, а следующий wait полминуты ждал
+       * перехода. С force проверка Playwright выключена вовсе, а по слою с pointer-events
+       * или iframe виджета он и сам ошибается. Предупреждение — не отказ: клик выполняется.
+       */
+      const hit = await hitAt(page, target, position.position || null);
       try {
         await target.click({ ...pressed, ...position });
       } catch (err) {
@@ -254,7 +273,7 @@ async function run(session, { action, selector, value, files, x, y, to, duration
         if (!fallback) throw err;
         return { action, selector, at: fallback, fallback: 'bbox', note: BBOX_NOTE };
       }
-      return { action, selector, ...(position.position ? { at: position.position } : {}) };
+      return { action, selector, ...(position.position ? { at: position.position } : {}), ...elsewhere(hit) };
     }
     case 'tap':
       return tap(session, target, { selector, x, y, pressed });
@@ -283,6 +302,165 @@ async function run(session, { action, selector, value, files, x, y, to, duration
 }
 
 const hasPoint = (x, y) => x !== undefined || y !== undefined;
+
+/**
+ * Что в точке клика: elementFromPoint по центру цели (или по точке от её угла). null — проверить
+ * нечем: цель вне окна (Playwright прокрутит к ней сам) или страница не ответила.
+ */
+async function hitAt(page, target, point) {
+  try {
+    const handle = target ? await target.elementHandle({ timeout: 2000 }) : null;
+    if (target && !handle) return null;
+    return await page.evaluate(
+      ([el, pt]) => {
+        const name = (node) => {
+          if (!node || !node.tagName) return null;
+          const cls = typeof node.className === 'string' ? node.className.trim().split(/\s+/).filter(Boolean).slice(0, 2) : [];
+          return node.tagName.toLowerCase() + (node.id ? '#' + node.id : '') + cls.map((c) => '.' + c).join('');
+        };
+        let x;
+        let y;
+        if (el) {
+          const r = el.getBoundingClientRect();
+          x = pt ? r.left + pt.x : r.left + r.width / 2;
+          y = pt ? r.top + pt.y : r.top + r.height / 2;
+        } else {
+          x = pt.x;
+          y = pt.y;
+        }
+        if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return null;
+        const hit = document.elementFromPoint(x, y);
+        return { inside: !el || Boolean(hit && (hit === el || el.contains(hit))), hit: name(hit), target: el ? name(el) : null };
+      },
+      [handle, point],
+    );
+  } catch {
+    return null;
+  }
+}
+
+function elsewhere(hit) {
+  if (!hit || hit.inside) return {};
+  return {
+    hitElsewhere: hit.hit,
+    warning: `В точке клика лежал ${hit.hit}, а не ${hit.target}: клик мог уйти в него (виджет, оверлей, баннер cookies). Проверьте результат; закрыть перекрытие — шагом раньше, скрыть насовсем — browser_route block или browser_style.`,
+  };
+}
+
+/** Что сейчас зажато: при оборванном пакете это отпускается, иначе кнопка висит до конца сессии. */
+export function held(session) {
+  session.held ??= { keys: new Set(), buttons: new Set(), touch: false };
+  return session.held;
+}
+
+/** Отпустить всё зажатое. Возвращает, что отпустили, — для ответа. */
+export async function releaseHeld(session) {
+  const state = session.held;
+  if (!state) return [];
+  const out = [];
+  for (const key of [...state.keys]) {
+    await session.page.keyboard.up(key).catch(() => {});
+    out.push(`key:${key}`);
+  }
+  for (const button of [...state.buttons]) {
+    await session.page.mouse.up({ button }).catch(() => {});
+    out.push(`mouse:${button}`);
+  }
+  if (state.touch && session.cdp) {
+    await session.cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }).catch(() => {});
+    out.push('touch');
+  }
+  session.held = { keys: new Set(), buttons: new Set(), touch: false };
+  return out;
+}
+
+async function touchChannel(session, what) {
+  if (session.profile.browser !== 'chromium') {
+    throw new Error(`${what} пальцем есть только в chromium (CDP), а сессия — ${session.profile.browser}. Откройте сессию без touch — тогда пойдёт мышью.`);
+  }
+  session.cdp ??= await session.page.context().newCDPSession(session.page);
+  return (type, point) =>
+    session.cdp.send('Input.dispatchTouchEvent', { type, touchPoints: point ? [{ x: point.x, y: point.y, id: 1 }] : [] });
+}
+
+/**
+ * Нажать или отпустить кнопку мыши (палец в touch-сессии) и держать между шагами.
+ *
+ * Отзыв с проверки анимаций: держать ЛКМ можно было только внутри drag, и снять кадры с зажатой
+ * кнопкой — эффект нажатия, «заряд» в игре, лупу на удержании — было нечем.
+ */
+async function pointerHold(session, action, target, { selector, x, y, button, wait }) {
+  const { page } = session;
+  const point = target || hasPoint(x, y) ? pointAt(await anchor(target, wait), x, y, action) : null;
+  const state = held(session);
+  if (session.profile?.hasTouch) {
+    const send = await touchChannel(session, action === 'down' ? 'Касание с удержанием' : 'Отпускание');
+    if (action === 'down') {
+      if (!point) throw new Error('Для down в touch-сессии нужна точка: selector или x и y.');
+      await send('touchStart', point);
+      state.touch = true;
+      session.pointer = point;
+    } else {
+      await send('touchEnd', null);
+      state.touch = false;
+    }
+    return { action, pointer: 'touch', ...(selector ? { selector } : {}), ...(point ? { at: round(point) } : {}) };
+  }
+  const which = button || 'left';
+  if (point) {
+    await page.mouse.move(point.x, point.y);
+    session.pointer = point;
+  }
+  const hit = action === 'down' && point ? await hitAt(page, null, point) : null;
+  await (action === 'down' ? page.mouse.down({ button: which }) : page.mouse.up({ button: which }));
+  state.buttons[action === 'down' ? 'add' : 'delete'](which);
+  return {
+    action,
+    pointer: 'mouse',
+    button: which,
+    ...(selector ? { selector } : {}),
+    ...(point ? { at: round(point) } : {}),
+    ...(hit?.hit ? { hit: hit.hit } : {}),
+  };
+}
+
+/**
+ * Провести указатель в точку за duration: с зажатой кнопкой это перетаскивание по шагам пакета,
+ * без неё — наведение по траектории. Точки идут с паузой, как в drag: игра считает скорость.
+ */
+async function pointerMove(session, target, { selector, x, y, duration, wait }) {
+  const { page } = session;
+  const end = pointAt(await anchor(target, wait), x, y, 'move');
+  const from = session.pointer || end;
+  const ms = duration ?? 0;
+  const points = ms ? Math.max(2, Math.round(ms / FRAME_MS)) : 1;
+  const along = (i) => ({ x: from.x + ((end.x - from.x) * i) / points, y: from.y + ((end.y - from.y) * i) / points });
+  const state = held(session);
+  if (session.profile?.hasTouch) {
+    if (!state.touch) throw new Error('move в touch-сессии ведёт зажатый палец: сначала down с точкой.');
+    const send = await touchChannel(session, 'Ведение');
+    for (let i = 1; i <= points; i += 1) {
+      if (ms) await page.waitForTimeout(ms / points);
+      await send('touchMove', along(i));
+    }
+  } else {
+    for (let i = 1; i <= points; i += 1) {
+      if (ms) await page.waitForTimeout(ms / points);
+      const p = along(i);
+      await page.mouse.move(p.x, p.y);
+    }
+  }
+  session.pointer = end;
+  return {
+    action: 'move',
+    pointer: session.profile?.hasTouch ? 'touch' : 'mouse',
+    ...(selector ? { selector } : {}),
+    from: round(from),
+    to: round(end),
+    ...(ms ? { ms, points } : {}),
+    ...(state.buttons.size ? { holding: [...state.buttons] } : {}),
+  };
+}
 
 /**
  * Точка на странице: от угла элемента, если он есть, иначе как есть.
@@ -383,6 +561,7 @@ async function drag(session, target, { selector, x, y, to, duration, wait }) {
     }
     await page.mouse.up();
   }
+  session.pointer = end;
   return {
     action: 'drag',
     ...(selector ? { selector } : {}),

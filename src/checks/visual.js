@@ -170,6 +170,50 @@ async function withHidden(page, selectors, report, fn) {
   }
 }
 
+const UNSTICK_MARK = 'data-lt-unstick';
+
+/**
+ * Открепить шапки и плашки на время кадра.
+ *
+ * Отзыв с 3abey: у сайта шапка position: sticky, и на полном снимке она наезжала на контент —
+ * каждый раз приходилось писать hide: [".header"], а шапка при этом пропадала из кадра вовсе.
+ * Здесь sticky становится static (место в потоке у неё и так есть, layout не едет), fixed —
+ * absolute: элемент остаётся на своём месте в начале документа один раз, а не поверх середины.
+ * Пометки и правило снимаются в finally.
+ */
+async function withUnstuck(page, enabled, report, fn) {
+  if (!enabled) return fn();
+  report.unstuck = await page
+    .evaluate((mark) => {
+      const counts = { sticky: 0, fixed: 0 };
+      for (const el of document.querySelectorAll('body *')) {
+        const position = getComputedStyle(el).position;
+        if (position !== 'sticky' && position !== 'fixed') continue;
+        el.setAttribute(mark, position);
+        counts[position] += 1;
+      }
+      const style = document.createElement('style');
+      style.setAttribute(mark, 'style');
+      style.textContent =
+        `[${mark}="sticky"]{position:static !important}` +
+        `[${mark}="fixed"]{position:absolute !important;transition:none !important}`;
+      document.head.appendChild(style);
+      void document.body?.offsetHeight;
+      return counts;
+    }, UNSTICK_MARK)
+    .catch(() => null);
+  try {
+    return await fn();
+  } finally {
+    await page
+      .evaluate((mark) => {
+        document.querySelectorAll(`style[${mark}]`).forEach((n) => n.remove());
+        document.querySelectorAll(`[${mark}]`).forEach((n) => n.removeAttribute(mark));
+      }, UNSTICK_MARK)
+      .catch(() => {});
+  }
+}
+
 /**
  * Что снимок сделал с живой страницей: об этом надо сказать в ответе.
  *
@@ -212,6 +256,7 @@ export async function takeScreenshot(page, {
   mask = [],
   hide = [],
   isolate = [],
+  unstick = false,
   omitBackground = false,
   format = 'png',
   quality = 80,
@@ -269,11 +314,13 @@ export async function takeScreenshot(page, {
   // здесь же, и лишний проход через диск ничего не даёт.
   const hiddenReport = {};
   const raw = await withIsolated(page, selector, isolate, () =>
-    withHidden(page, hide, hiddenReport, async () => {
-      if (selector) return (await resolveShotTarget(page, selector, timeout)).screenshot(common);
-      if (clip) return page.screenshot({ ...common, fullPage: true, clip });
-      return page.screenshot({ ...common, fullPage });
-    }),
+    withUnstuck(page, unstick, hiddenReport, () =>
+      withHidden(page, hide, hiddenReport, async () => {
+        if (selector) return (await resolveShotTarget(page, selector, timeout)).screenshot(common);
+        if (clip) return page.screenshot({ ...common, fullPage: true, clip });
+        return page.screenshot({ ...common, fullPage });
+      }),
+    ),
   );
 
   let pipeline = sharp(raw);
@@ -297,6 +344,7 @@ export async function takeScreenshot(page, {
     ...(clipNote ? { clipNote } : {}),
     ...(hiddenReport.list ? { hidden: hiddenReport.list } : {}),
     ...(hiddenReport.warning ? { hideWarning: hiddenReport.warning } : {}),
+    ...(hiddenReport.unstuck ? { unstuck: hiddenReport.unstuck } : {}),
   };
 }
 

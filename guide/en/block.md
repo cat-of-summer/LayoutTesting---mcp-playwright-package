@@ -133,9 +133,12 @@ What to read in the `browser_goto` answer when navigating again to the same addr
 
 - `reloaded: true` — the browser cache was bypassed entirely, stylesheets and scripts included;
 - if the page still serves the old thing after that, **the old thing comes from the server**. A dev
-  server keeps its own transform cache, and neither the browser cache bypass nor `?v=<number>`
-  touches it. The cure is restarting the dev server — by the PID on the port, not by killing every
-  `node` process on the machine;
+  server keeps its own transform cache, nginx has `open_file_cache`, a CDN may sit in front, and
+  the browser cache bypass touches none of them. The cure is restarting the dev server — by the PID
+  on the port, not by killing every `node` process on the machine — or flushing the server cache;
+- `staleAssets` — the site own CSS or JS came back different at its address and with a random
+  parameter: the stale version is held by a server cache. To check the edit without touching the
+  server — `browser_goto` with `bustAssets: true`;
 - `retried: 1` — the first attempt hit a refused connection and the second went through: the
   server was coming back up;
 - `recovered` — the session was sitting on a browser error page and this navigation brought it

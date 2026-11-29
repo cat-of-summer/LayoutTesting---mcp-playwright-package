@@ -429,6 +429,7 @@ function collectLayoutIssues(options) {
   };
 
   const docEl = document.documentElement;
+  /* culprits дописываются ниже, когда известны вылезающие элементы. */
   if (docEl.scrollWidth > docEl.clientWidth + 1) {
     issues.documentOverflow = {
       scrollWidth: docEl.scrollWidth,
@@ -692,16 +693,41 @@ function collectLayoutIssues(options) {
   // Предок и потомок вылезают на одну и ту же величину — виноват кто-то один.
   // Оставляем самого глубокого: он и есть источник, остальные лишь растянуты им.
   const overflowSet = new Set(overflowing.map((o) => o.el));
-  issues.overflowingElements = overflowing
+  const sources = overflowing
     .filter((o) => {
       const parent = o.el.parentElement;
       if (!parent || !overflowSet.has(parent)) return true;
       const parentRight = parent.getBoundingClientRect().right;
       return Math.abs(parentRight - o.right) > 1;
     })
-    .sort((a, b) => b.overflowRight + b.overflowLeft - (a.overflowRight + a.overflowLeft))
-    .slice(0, maxItems)
-    .map(({ el, right, ...rest }) => rest);
+    .sort((a, b) => b.overflowRight + b.overflowLeft - (a.overflowRight + a.overflowLeft));
+  issues.overflowingElements = sources.slice(0, maxItems).map(({ el, right, ...rest }) => rest);
+
+  /*
+   * Кто именно даёт scrollWidth. Отзыв с 3abey: на вопрос «что даёт 404 при 375» агент писал
+   * свой browser_eval с исключениями для каруселей. Здесь — топ виновников вне прокручиваемых
+   * контейнеров (карусели в них полосу документа не дают и сюда не попадают), с правой
+   * границей и тем, чем элемент задан по ширине: обычно причина видна по одному из полей.
+   */
+  if (issues.documentOverflow && sources.length) {
+    issues.documentOverflow.culprits = sources.slice(0, 5).map(({ el, selector, right, overflowRight, overflowLeft }) => {
+      const s = getComputedStyle(el);
+      const sizing = {};
+      if (s.width && s.width !== 'auto') sizing.width = s.width;
+      if (s.minWidth && s.minWidth !== '0px' && s.minWidth !== 'auto') sizing.minWidth = s.minWidth;
+      if (s.marginLeft.startsWith('-') || s.marginRight.startsWith('-')) sizing.margin = `${s.marginLeft} ${s.marginRight}`;
+      if (s.position !== 'static') sizing.position = s.position;
+      if (s.transform && s.transform !== 'none') sizing.transform = s.transform.slice(0, 60);
+      if (s.whiteSpace === 'nowrap' || s.whiteSpace === 'pre') sizing.whiteSpace = s.whiteSpace;
+      return {
+        selector,
+        right: Math.round(right),
+        ...(overflowRight ? { overflowRight } : {}),
+        ...(overflowLeft ? { overflowLeft } : {}),
+        ...(Object.keys(sizing).length ? { sizing } : {}),
+      };
+    });
+  }
 
   /*
    * Мелкие цели и исключения WCAG 2.5.8.

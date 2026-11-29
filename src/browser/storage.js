@@ -133,9 +133,36 @@ const webStorage = (session, scope, action, payload) =>
     [scope, action, payload],
   );
 
-export async function getStorage(session, scope) {
+/** Сколько кук без фильтра ещё не повод подсказывать domain. */
+const COOKIES_HINT_AT = 30;
+
+/**
+ * Куки под фильтр: domain — суффикс домена (3abey.ru берёт и www.3abey.ru), name — имя.
+ *
+ * Без фильтра get отдавал куки всех доменов разом — яндекс, mail.ru, google, — и нужная
+ * сессионная терялась в полусотне чужих. Чистая функция ради теста.
+ */
+export function filterCookies(cookies, { domain = null, name = null } = {}) {
+  const want = domain ? String(domain).replace(/^\./, '').toLowerCase() : null;
+  return cookies.filter((c) => {
+    if (name && c.name !== name) return false;
+    if (!want) return true;
+    const host = String(c.domain || '').replace(/^\./, '').toLowerCase();
+    return host === want || host.endsWith(`.${want}`);
+  });
+}
+
+export async function getStorage(session, scope, { domain = null, name = null } = {}) {
   const out = {};
-  if (scope === 'cookies' || scope === 'all') out.cookies = await session.context.cookies();
+  if (scope === 'cookies' || scope === 'all') {
+    const all = await session.context.cookies();
+    out.cookies = filterCookies(all, { domain, name: scope === 'cookies' ? name : null });
+    if (out.cookies.length !== all.length) out.cookiesTotal = all.length;
+    else if (!domain && all.length > COOKIES_HINT_AT) {
+      const domains = [...new Set(all.map((c) => String(c.domain).replace(/^\./, '')))].slice(0, 12);
+      out.cookiesNote = `${all.length} кук с ${domains.length} доменов (${domains.join(', ')}). Сузить — domain: "сайт.ru", одну — scope: cookies и name.`;
+    }
+  }
   if (scope === 'local' || scope === 'all') out.localStorage = await webStorage(session, 'local', 'get');
   if (scope === 'session' || scope === 'all') out.sessionStorage = await webStorage(session, 'session', 'get');
   if (scope !== 'cookies') {

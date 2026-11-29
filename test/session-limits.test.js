@@ -17,6 +17,9 @@ process.env.LT_MAX_SESSIONS = '2';
 process.env.LT_SESSION_IDLE_MS = '600000';
 process.env.LT_SESSION_MAX_AGE_MS = '0';
 process.env.LT_SESSION_SWEEP_MS = '600000';
+/* Без окна активности: здесь проверяется сам порядок LRU, а защита рабочих сессий от
+   вытеснения — в feedback-9-fixes (pickVictim). */
+process.env.LT_SESSION_ACTIVE_MS = '0';
 
 let pool;
 

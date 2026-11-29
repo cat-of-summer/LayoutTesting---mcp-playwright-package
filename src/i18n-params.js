@@ -99,8 +99,8 @@ const EN = {
   'Какие поля вернуть. Без них возвращаются все': 'Which fields to return. All of them by default',
   'Какой атрибут снять с найденных узлов': 'Which attribute to read off the matched nodes',
   'Качество jpeg и webp, 1–100 (по умолчанию 80)': 'Quality for jpeg and webp, 1–100 (default 80)',
-  'Ключ для set в local и session; имя файла для export и import':
-    'Key for set in local and session; file name for export and import',
+  'Ключ для set в local и session; имя файла для export и import; для get со scope: cookies — имя куки':
+    'Key for set in local and session; file name for export and import; for get with scope: cookies — the cookie name',
   'Код ответа, например 404': 'Response status code, e.g. 404',
   'Куда увести запрос при redirect': 'Where to send the request for redirect',
   'Любой адрес сайта — robots.txt и sitemap.xml берутся от его корня':
@@ -407,6 +407,34 @@ const EN = {
   'Выполнить на каждой из этих страниц по очереди в текущей сессии': 'Run on each of these pages in turn in the current session',
   'list — сохранённые скрипты, remove — удалить по name. По умолчанию run': 'list — the saved scripts, remove — delete by name. run by default',
   'Вложить кадр кусками в натуральную величину — мелкие дефекты видны без clip по частям': 'Embed the frame in full-size pieces — small defects are visible without clipping part by part',
+  "CSS и JS страницы — со случайным параметром, мимо кэша сервера":
+    "The page CSS and JS with a random parameter, past the server cache",
+  "Для down и up: кнопка мыши вместо клавиши":
+    "For down and up: a mouse button instead of a key",
+  "Сохранить steps сценарием под этим именем":
+    "Save steps as a scenario under this name",
+  "Прогнать сохранённый сценарий; list — перечень, remove: имя — удалить":
+    "Replay a saved scenario; list — the list, remove: name — delete",
+  "Подстановки {{имя}} в шаги сценария":
+    "Substitutions for {{name}} in scenario steps",
+  "С urls: вернуться на исходную страницу":
+    "With urls: go back to the original page",
+  "Только эти типы ресурсов; без pattern — на всех адресах. Отключить медиа: [\"image\",\"media\"]":
+    "Only these resource types; without pattern — on every address. Turn media off: [\"image\",\"media\"]",
+  "Для get: куки только этого домена и поддоменов":
+    "For get: cookies of this domain and its subdomains only",
+  "Текст (без учёта регистра); для sources ещё и /regex/flags":
+    "Text (case-insensitive); for sources also /regex/flags",
+  "Роль: button, link, heading, textbox…":
+    "Role: button, link, heading, textbox…",
+  "dom (по умолчанию) — элементы, sources — исходники стилей и скриптов":
+    "dom (default) — elements, sources — style and script sources",
+  "Сколько совпадений показать. По умолчанию 20":
+    "How many matches to show. 20 by default",
+  "Открепить sticky и fixed на время кадра: шапка не наезжает":
+    "Unpin sticky and fixed for the shot: the header does not overlap",
+  "Найти по словам в темах, инструментах и регламенте":
+    "Search topics, tools and the handbook by words",
 };
 
 /**

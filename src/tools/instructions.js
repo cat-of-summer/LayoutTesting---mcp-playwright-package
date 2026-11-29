@@ -209,13 +209,21 @@ const HINTS = [
   },
   {
     groups: ['observe'],
-    ru: `- «сохрани страницу», «работай по копии, не дёргай сайт» — page_save;`,
-    en: `- "save the page", "work off a local copy, stop hitting the site" — page_save;`,
+    ru: `- «сохрани страницу», «работай по копии, не дёргай сайт» — page_save; «найди на странице», «где
+  кнопка с этим текстом» — page_find; «где это правило в CSS», «в каком файле класс» — page_find с
+  in: "sources";`,
+    en: `- "save the page", "work off a local copy, stop hitting the site" — page_save; "find it on the
+  page", "where is the button with this text" — page_find; "where is this CSS rule", "which file has
+  the class" — page_find with in: "sources";`,
   },
   {
     groups: ['session'],
-    ru: `- нужен доступ за логином — browser_storage: сохранить состояние и подставлять его по имени.`,
-    en: `- something is behind a login — browser_storage: save the state, then pass it by name.`,
+    ru: `- нужен доступ за логином — browser_storage: сохранить состояние и подставлять его по имени;
+  «повтори сценарий», «прогони как тест» — browser_act со steps и шагами expect: save: имя сохраняет
+  сценарий, scenario: имя прогоняет снова и отвечает passed.`,
+    en: `- something is behind a login — browser_storage: save the state, then pass it by name; "replay the
+  scenario", "run it as a test" — browser_act with steps and expect steps: save: name stores the
+  scenario, scenario: name replays it and answers passed.`,
   },
 ];
 

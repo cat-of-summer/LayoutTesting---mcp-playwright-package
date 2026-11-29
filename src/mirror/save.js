@@ -29,6 +29,19 @@ export const pageDirOf = (siteId, pageId) => path.join(siteDirOf(siteId), 'pages
 /** Сколько уровней @import и url() внутри CSS обходим. Дальше начинается чужая сборка. */
 const CSS_DEPTH = 2;
 
+/** Тот же адрес без якоря: ответ перехода годится странице, на которой стоит вкладка. */
+function sameAddress(a, b) {
+  try {
+    const x = new URL(a);
+    const y = new URL(b);
+    x.hash = '';
+    y.hash = '';
+    return x.href === y.href;
+  } catch {
+    return a === b;
+  }
+}
+
 async function fetchResource(request, url) {
   const response = await request.get(url, { timeout: 15000, failOnStatusCode: false });
   if (!response.ok()) return { ok: false, status: response.status() };
@@ -58,12 +71,26 @@ export async function savePage(session, { siteId, assets = true, scripts = 'stri
   const rendered = await session.page.content();
   const warnings = [];
 
+  let rawSource = null;
   if (raw) {
-    /* Сырой ответ берём повторным запросом через тот же контекст: page.content() отдаёт уже
-       отрендеренный DOM, и «что видит робот без JS» по нему не восстановить. */
-    const original = await fetchResource(session.context.request, pageUrl).catch(() => ({ ok: false }));
-    if (original.ok) await fs.writeFile(path.join(dir, 'raw.html'), original.body);
-    else warnings.push('Сырой ответ сервера получить не удалось — сохранён только отрендеренный DOM.');
+    /*
+     * Сырой ответ — тот, что браузер получил на переходе: gotoAndSettle держит его тело. Это
+     * ровно то, что отдал сервер этой сессии. Повторный запрос — запасной путь: у него другие
+     * куки (Битрикс отдаёт другой HTML после первого визита), а у страниц с формой — другой
+     * ответ вовсе. page.content() не годится: это уже отрендеренный DOM.
+     */
+    const kept = session.lastResponse;
+    if (kept?.body != null && kept.url && sameAddress(kept.url, pageUrl)) {
+      await fs.writeFile(path.join(dir, 'raw.html'), kept.body);
+      rawSource = kept.bodyTruncated ? 'navigation (обрезан до 2 МБ)' : 'navigation';
+    } else {
+      const original = await fetchResource(session.context.request, pageUrl).catch(() => ({ ok: false }));
+      if (original.ok) {
+        await fs.writeFile(path.join(dir, 'raw.html'), original.body);
+        rawSource = 'refetch';
+        warnings.push('Сырой ответ получен повторным запросом: тело перехода недоступно (страница сменилась без browser_goto). Сервер мог ответить иначе, чем браузеру.');
+      } else warnings.push('Сырой ответ сервера получить не удалось — сохранён только отрендеренный DOM.');
+    }
   }
 
   const { document } = parseHTML(rendered);
@@ -201,7 +228,8 @@ export async function savePage(session, { siteId, assets = true, scripts = 'stri
     pageId,
     url: pageUrl,
     dir,
-    files: { page: path.join(dir, 'page.html'), raw: raw ? path.join(dir, 'raw.html') : null },
+    files: { page: path.join(dir, 'page.html'), raw: rawSource ? path.join(dir, 'raw.html') : null },
+    ...(rawSource ? { rawSource } : {}),
     assets: stats,
     rewritten: rewriteStats,
     warnings: warnings.length ? warnings : null,

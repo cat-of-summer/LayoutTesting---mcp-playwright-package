@@ -194,10 +194,11 @@ let counter = 0;
 
 export function listRoutes(session) {
   return (session.routes || []).map(
-    ({ id, pattern, handler, hits, rewrites, target, lastRewrite, lastError, record, recorded }) => ({
+    ({ id, pattern, handler, hits, rewrites, target, lastRewrite, lastError, record, recorded, resourceTypes }) => ({
       id,
       pattern,
       handler,
+      ...(resourceTypes ? { resourceTypes } : {}),
       target,
       hits,
       // Сколько запросов записано — чтобы не ходить за журналом наугад.
@@ -232,11 +233,26 @@ export function listRecorded(session, { id = null, limit = 20 } = {}) {
   }));
 }
 
+/** Типы ресурсов Playwright (request.resourceType()). В схеме — строки: перечень дорог в манифесте. */
+export const RESOURCE_TYPES = [
+  'document', 'stylesheet', 'image', 'media', 'font', 'script', 'texttrack',
+  'xhr', 'fetch', 'eventsource', 'websocket', 'manifest', 'other',
+];
+
 export async function addRoute(
   session,
-  { pattern, handler = 'block', body, contentType, status = 200, url, file, from, to, record = false },
+  { pattern, handler = 'block', body, contentType, status = 200, url, file, from, to, record = false, resourceTypes = null },
 ) {
-  if (!pattern) throw new Error('Нужен pattern.');
+  /*
+   * Тип ресурса вместо маски адреса: отключить картинки, видео и шрифты разом. По расширению
+   * это не сделать — у картинок CDN и ресайзеров адрес без .jpg, а видео идёт потоком. Без
+   * pattern правило с типами ловит всё ('**').
+   */
+  const types = resourceTypes?.length ? [...new Set(resourceTypes)] : null;
+  const unknown = (types || []).filter((type) => !RESOURCE_TYPES.includes(type));
+  if (unknown.length) throw new Error(`Неизвестные resourceTypes: ${unknown.join(', ')}. Бывают: ${RESOURCE_TYPES.join(', ')}.`);
+  if (!pattern && types) pattern = '**';
+  if (!pattern) throw new Error('Нужен pattern — или resourceTypes: ["image", "media", "font"].');
   if (handler === 'fulfill' && body === undefined) throw new Error('Для fulfill нужен body.');
   if (handler === 'redirect' && !url) throw new Error('Для redirect нужен url.');
   if (handler === 'file' && !file) throw new Error('Для file нужен file — путь относительно рабочего каталога стенда.');
@@ -254,6 +270,7 @@ export async function addRoute(
     rewrites: 0,
     record,
     recorded: [],
+    resourceTypes: types,
   };
 
   const fn = async (route, request) => {
@@ -292,6 +309,8 @@ export async function addRoute(
 
   // Ошибка внутри обработчика вешает запрос навсегда — страховка обязательна.
   entry.fn = async (route, request) => {
+    /* Чужой тип — дальше по цепочке правил, как будто этого правила нет. */
+    if (types && !types.includes(request.resourceType())) return route.fallback();
     /* Запись идёт до обработчика и в своём try: сломанный разбор тела не должен отменять
        подмену, ради которой правило и заводили. */
     if (record) {

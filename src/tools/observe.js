@@ -10,6 +10,7 @@ import { d } from '../i18n-params.js';
 import { siteRef } from '../artifacts.js';
 import { createSession, closeSession, getSession, gotoAndSettle, sessionAt } from '../browser/pool.js';
 import { pageSnapshot } from '../checks/snapshot.js';
+import { findInDom, findInSources } from '../checks/find.js';
 import { likelyDefects } from '../checks/settled.js';
 import { CONFIG } from '../config.js';
 import { cappedTail, json, profileCoreSchema, text } from './shared.js';
@@ -63,6 +64,31 @@ export function register(server) {
       return text(
         `${snap.title} — ${snap.url}\nlang=${snap.lang} dir=${snap.dir}${snap.truncated ? ' (обрезано)' : ''}\n\n${snap.text}`,
       );
+    },
+  );
+
+  server.registerTool(
+    'page_find',
+    {
+      title: t({ ru: 'Поиск на странице', en: 'Find on the page' }),
+      description: t({
+        ru: 'Элементы по тексту, селектору или роли — с готовым селектором, рамкой, видимостью и тем, что их перекрывает. in: "sources" ищет строку или /regex/ в загруженных CSS и JS, inline-стилях и скриптах и исходном HTML: файл, строка, фрагмент.',
+        en: 'Elements by text, selector or role — with a ready selector, box, visibility and whatever covers them. in: "sources" searches a string or /regex/ in the loaded CSS and JS, inline styles and scripts and the raw HTML: file, line, snippet.',
+      }),
+      inputSchema: {
+        sessionId: z.string(),
+        text: z.string().optional().describe(d('Текст (без учёта регистра); для sources ещё и /regex/flags')),
+        selector: z.string().optional(),
+        role: z.string().optional().describe(d('Роль: button, link, heading, textbox…')),
+        in: z.enum(['dom', 'sources']).optional().describe(d('dom (по умолчанию) — элементы, sources — исходники стилей и скриптов')),
+        limit: z.number().optional().describe(d('Сколько совпадений показать. По умолчанию 20')),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ sessionId, text: query, selector, role, in: where = 'dom', limit }) => {
+      const session = getSession(sessionId);
+      if (where === 'sources') return json(await findInSources(session, query, { limit: limit ?? 30 }));
+      return json(await findInDom(session.page, { text: query, selector, role, limit: limit ?? 20 }));
     },
   );
 
@@ -137,7 +163,14 @@ export function register(server) {
       );
       /* Предупреждения библиотек — отдельной строкой: в общем логе их списывали как шум. */
       const defects = likelyDefects(rawConsole);
-      return json({ scope, ...(defects.length ? { likelyDefects: defects } : {}), ...shown });
+      /* Вырезанные сервером скрипты ошибок в консоль не пишут: след есть только в исходном HTML. */
+      const tampering = session.lastResponse?.tampering;
+      return json({
+        scope,
+        ...(defects.length ? { likelyDefects: defects } : {}),
+        ...(tampering ? { scriptTampering: tampering } : {}),
+        ...shown,
+      });
     },
 
   );

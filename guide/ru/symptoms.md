@@ -78,3 +78,9 @@
 | Непонятно, как движется анимация в макете | `motion_frames` |
 | Анимация на странице не такая, как в макете | `motion_frames` с `url` |
 | Предупреждение Swiper или Vue в консоли | `page_logs`: `likelyDefects` |
+| Вкладки или кнопки молчат, а ошибок в консоли нет | `page_logs`: `scriptTampering` — сервер (WAF) вырезал скрипт |
+| Кто даёт горизонтальный скролл | `layout_audit`: `documentOverflow.culprits` |
+| Правка CSS не видна после `reloaded: true` | `browser_goto`: `staleAssets`, затем `bustAssets: true` |
+| Шапка наезжает на контент полного кадра | `screenshot` с `unstick: true` |
+| Клик ушёл не туда, следующий шаг ждёт впустую | `browser_act`: `hitElsewhere` в ответе клика |
+| Где элемент с этим текстом, в каком файле правило | `page_find`, с `in: "sources"` — по CSS и JS |

@@ -7,6 +7,7 @@
  */
 
 import net from 'node:net';
+import { lookup } from 'node:dns/promises';
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '0.0.0.0', '[::1]']);
 
@@ -17,8 +18,13 @@ const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '0.0.0.0', '[::1]']);
  * вспоминают — после ERR_CONNECTION_REFUSED, и тогда уходит четыре-пять вызовов на догадки:
  * 172.18.0.1, потом 403 от Vite, потом allowedHosts. Рецепт должен стоять в самой ошибке.
  */
+const REFUSED = /ERR_CONNECTION_REFUSED|ERR_NAME_NOT_RESOLVED|NS_ERROR_CONNECTION_REFUSED|NS_ERROR_UNKNOWN_HOST|Could not connect|ECONNREFUSED/i;
+
+/** Отказ соединения или неразрешённое имя — то, к чему есть что подсказать. */
+export const isRefused = (message) => REFUSED.test(String(message));
+
 export function navigationErrorHint(message, url) {
-  if (!/ERR_CONNECTION_REFUSED|ERR_NAME_NOT_RESOLVED|NS_ERROR_CONNECTION_REFUSED|NS_ERROR_UNKNOWN_HOST|Could not connect|ECONNREFUSED/i.test(String(message))) {
+  if (!isRefused(message)) {
     return null;
   }
   let parsed;
@@ -44,6 +50,58 @@ export function navigationErrorHint(message, url) {
     );
   }
   return null;
+}
+
+/** Слушает ли кто-нибудь host:port — только TCP, без запроса. */
+function tcpState(host, port, ms = 1500) {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host, port });
+    const done = (state) => {
+      socket.destroy();
+      resolve(state);
+    };
+    socket.setTimeout(ms, () => done('timeout'));
+    socket.once('connect', () => done('open'));
+    socket.once('error', (err) => done(err.code === 'ECONNREFUSED' ? 'refused' : err.code || 'error'));
+  });
+}
+
+/**
+ * Подсказка к отказу соединения с адресом не на машине человека: куда на самом деле пошёл
+ * браузер и что там слушает.
+ *
+ * Отзыв с 3abey: browser_open https://… с hostMap на IP nginx-контейнера отвечал голым
+ * ERR_CONNECTION_REFUSED — на 443 у контейнера никто не слушал, на 80 сайт отвечал. А без
+ * hostMap было неясно, во что домен вообще разрешается внутри стенда. Обе вещи проверяются
+ * за секунду, и ответ сразу говорит, что поменять.
+ *
+ * lookupFn и probeFn подменяются в тесте.
+ */
+export async function connectionHint(url, { hostMap = null, lookupFn = lookup, probeFn = tcpState } = {}) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (!/^https?:$/.test(parsed.protocol) || LOCAL_HOSTS.has(parsed.hostname) || parsed.hostname === 'host.docker.internal') return null;
+  const mapped = hostMap?.[parsed.hostname] || null;
+  let ip = mapped;
+  if (!ip) {
+    ip = await lookupFn(parsed.hostname).then((r) => r.address).catch(() => null);
+    if (!ip) return `Имя ${parsed.hostname} не разрешается внутри контейнера стенда. Локальный стенд — browser_open с hostMap: {"${parsed.hostname}": "<IP контейнера>"}.`;
+  }
+  const port = Number(parsed.port) || (parsed.protocol === 'https:' ? 443 : 80);
+  const other = parsed.protocol === 'https:' ? 80 : 443;
+  const [here, there] = await Promise.all([probeFn(ip, port), parsed.port ? Promise.resolve(null) : probeFn(ip, other)]);
+  const where = mapped ? `${parsed.hostname} → ${ip} по hostMap` : `${parsed.hostname} разрешился в ${ip}`;
+  if (here === 'open') return `${where}; порт ${port} открыт, но соединение сброшено — проверьте сертификат и виртуальный хост.`;
+  const swap = new URL(url);
+  swap.protocol = parsed.protocol === 'https:' ? 'http:' : 'https:';
+  if (there === 'open') {
+    return `${where}: на ${port} никто не слушает, на ${other} отвечает — откройте ${swap.toString()}`;
+  }
+  return `${where}: ни ${port}, ни ${other} не отвечают (${here}${there ? `/${there}` : ''}). ${mapped ? 'Проверьте IP контейнера (docker inspect) и что он в одной сети со стендом.' : 'Внутри контейнера домен ведёт не туда, куда в браузере человека: локальный стенд — через hostMap.'}`;
 }
 
 /**

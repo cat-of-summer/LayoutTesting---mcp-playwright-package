@@ -59,6 +59,7 @@ export function register(server) {
           .describe(
             d('Оставить в кадре только эти элементы, остальных соседей убрать из потока (display: none). Так снимают пару соседних блоков без остальных — например, чтобы показать наложение'),
           ),
+        unstick: z.boolean().optional().describe(d('Открепить sticky и fixed на время кадра: шапка не наезжает')),
         format: z.enum(['png', 'jpeg', 'webp']).optional().describe(d('По умолчанию png')),
         quality: z.number().optional().describe(d('Качество jpeg и webp, 1–100 (по умолчанию 80)')),
         maxWidth: z.number().optional().describe(d('Уменьшить до этой ширины — для вставки в документы')),
@@ -80,6 +81,7 @@ export function register(server) {
       mask,
       hide,
       isolate,
+      unstick,
       format,
       quality,
       maxWidth,
@@ -102,6 +104,7 @@ export function register(server) {
         mask,
         hide,
         isolate,
+        unstick,
         format,
         quality,
         maxWidth,

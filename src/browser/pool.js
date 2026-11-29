@@ -5,8 +5,21 @@ import { contextOptions, hostResolverRules, normalizeProfile, profileKey } from 
 import { applyProfileToPage, applyThrottle, stabilize } from './stabilize.js';
 import { reapplyInjections } from './inject.js';
 import { installDownloads } from './downloads.js';
-import { blockedHostHint, isErrorPage, navigationErrorHint, probeHint, probeServer, responseFacts, sameDocument } from './response.js';
+import {
+  blockedHostHint,
+  connectionHint,
+  isErrorPage,
+  isRefused,
+  navigationErrorHint,
+  probeHint,
+  probeServer,
+  responseFacts,
+  sameDocument,
+} from './response.js';
+import { assetFreshness, bustRoute, ownAssets } from './assets-check.js';
+import { scriptTampering } from '../checks/settled.js';
 import { t } from '../i18n.js';
+import { currentClient } from './client.js';
 
 const ENGINES = { chromium, firefox, webkit };
 
@@ -28,7 +41,7 @@ const EVICTED_KEEP = 50;
 
 const REASONS = {
   idle: 'простой дольше LT_SESSION_IDLE_MS',
-  maxAge: 'достигнут предельный возраст LT_SESSION_MAX_AGE_MS (с keepAlive — LT_SESSION_KEEPALIVE_MAX_MS)',
+  maxAge: 'достигнут предельный возраст LT_SESSION_MAX_AGE_MS без обращений последние минуты (потолок для активной сессии — LT_SESSION_KEEPALIVE_MAX_MS)',
   lru: 'вытеснена под новую сессию, достигнут потолок LT_MAX_SESSIONS',
   crashed: 'страница упала',
   contextClosed: 'контекст браузера закрыт снаружи',
@@ -249,16 +262,18 @@ function safeUrl(session) {
 }
 
 /** Убрать сессию из живых и записать в журнал, почему. Контекст не закрывает. */
-function forget(session, reason) {
+function forget(session, reason, detail = null) {
   if (!sessions.has(session.id)) return;
   sessions.delete(session.id);
   evicted.set(session.id, {
     reason,
+    ...(detail ? { detail } : {}),
     at: new Date().toISOString(),
     url: safeUrl(session),
     key: session.key,
     reopen: session.reopen,
     needsAuth: session.needsAuth,
+    client: session.client,
   });
   while (evicted.size > EVICTED_KEEP) evicted.delete(evicted.keys().next().value);
 }
@@ -269,37 +284,119 @@ function sessionGone(id) {
     return new Error(`Сессия ${id} не найдена — такой и не было. Откройте новую через browser_open.`);
   }
   const parts = [
-    `Сессия ${id} закрыта: ${REASONS[past.reason] || past.reason} (${past.at}).`,
+    `Сессия ${id} закрыта: ${REASONS[past.reason] || past.reason}${past.detail ? ` — ${past.detail}` : ''} (${past.at}).`,
     past.url ? `Была на ${past.url}, профиль ${past.key}.` : `Профиль ${past.key}.`,
     `Откройте новую через browser_open с теми же условиями: ${JSON.stringify(past.reopen || {})}`,
   ];
   if (past.needsAuth) {
     parts.push('Доступ (auth и заголовки) передайте заново — в журнале он не хранится.');
   }
-  if (past.reason === 'idle') {
+  if (past.reason === 'idle' || past.reason === 'maxAge') {
     parts.push('Для долгой работы, когда между проверками пишется код, открывайте сессию с keepAlive: true — простой её не закроет.');
+  }
+  if (past.reason === 'lru') {
+    parts.push('Логин переносится без повторного входа: browser_storage export в живой сессии, затем browser_open со storageState.');
   }
   return new Error(parts.join(' '));
 }
 
 /**
+ * Окно активности: сессию, к которой обращались за это время, не закрывают ни по возрасту,
+ * ни вытеснением. Отзыв с редизайна 3abey: сессия, с которой агент работал минуту назад,
+ * закрылась по LT_SESSION_MAX_AGE_MS посреди сценария с открытым попапом — возраст считался
+ * от создания, и работа не продлевала его ни на секунду.
+ */
+const activeWindow = (limits = CONFIG) => Math.min(limits.sessionActiveMs ?? 0, limits.sessionIdleMs || Infinity);
+/** За сколько до жёсткого потолка ответы начинают предупреждать. */
+export const EXPIRY_WARN_MS = 10 * 60 * 1000;
+
+/**
+ * Что будет с сессией: закрыть сейчас (и почему) или когда закроется самое раннее.
+ *
+ * Чистая функция от сессии, часов и границ — проверяется без браузера.
+ *
+ * - keepAlive: простой не закрывает, потолок — LT_SESSION_KEEPALIVE_MAX_MS от создания;
+ * - обычная: простой — LT_SESSION_IDLE_MS; предельный возраст LT_SESSION_MAX_AGE_MS
+ *   закрывает только сессию, к которой не обращались в окне активности; активная живёт
+ *   дальше, но не дольше того же потолка, что и keepAlive.
+ */
+export function sessionLifetime(session, now = Date.now(), limits = CONFIG) {
+  const { sessionIdleMs: idleMs, sessionMaxAgeMs: maxAgeMs, sessionKeepAliveMaxMs: hardMs } = limits;
+  const age = now - session.createdMs;
+  const idle = now - session.lastUsedMs;
+  const hardAt = hardMs ? session.createdMs + hardMs : Infinity;
+  if (hardMs && age >= hardMs) return { close: 'maxAge', hardAt, deadlineAt: hardAt };
+
+  if (session.keepAlive) return { close: null, hardAt, deadlineAt: hardAt };
+
+  if (idleMs && idle >= idleMs) return { close: 'idle', hardAt, deadlineAt: now };
+  const window = activeWindow(limits);
+  if (maxAgeMs && age >= maxAgeMs && idle >= window) return { close: 'maxAge', hardAt, deadlineAt: now };
+
+  /* Самый ранний срок, если больше не трогать: простой либо возраст плюс окно активности. */
+  const idleAt = idleMs ? session.lastUsedMs + idleMs : Infinity;
+  const ageAt = maxAgeMs ? Math.max(session.createdMs + maxAgeMs, session.lastUsedMs + window) : Infinity;
+  return { close: null, hardAt, deadlineAt: Math.min(idleAt, ageAt, hardAt), extended: Boolean(maxAgeMs && age >= maxAgeMs) };
+}
+
+/**
+ * Предупреждение в ответ: до жёсткого потолка меньше десяти минут. Продлить его нельзя, и
+ * лучше узнать заранее, чем на полпути через оформление заказа.
+ */
+export function expiryWarning(session, now = Date.now()) {
+  const life = sessionLifetime(session, now);
+  if (!Number.isFinite(life.hardAt)) return null;
+  const left = life.hardAt - now;
+  if (left > EXPIRY_WARN_MS || left <= 0) return null;
+  return {
+    sessionExpiresInMs: left,
+    sessionExpiresNote: `Сессия ${session.id} закроется через ${Math.ceil(left / 60000)} мин: потолок LT_SESSION_KEEPALIVE_MAX_MS. Сохраните вход (browser_storage export) и откройте новую со storageState, пока эта жива.`,
+  };
+}
+
+/**
  * Освободить место под новую сессию.
  *
- * Вытесняется та, к которой дольше всех не обращались. Сессии внутренних прогонов — обход,
- * матрица — не трогаем: убить браузер идущего обхода ради разовой проверки заведомо хуже,
- * чем честно сказать, что стенд занят.
+ * Порядок жертв: сначала свои давние, потом чужие давние. Сессию, к которой обращались в окне
+ * активности, не трогаем вовсе: шесть агентов в параллели выбивали рабочие сессии друг друга,
+ * и пострадавший видел только «сессия закрыта». Честный отказ с перечнем лучше: открывающий
+ * сам решит, какую из своих закрыть.
+ *
+ * Сессии внутренних прогонов — обход, матрица — не трогаем тоже: убить браузер идущего обхода
+ * ради разовой проверки заведомо хуже, чем честно сказать, что стенд занят.
  */
+export function pickVictim(list, client, now = Date.now(), window = activeWindow()) {
+  const idleOnes = list.filter((s) => !s.owned && now - s.lastUsedMs >= window);
+  const byAge = (a, b) => a.lastUsedMs - b.lastUsedMs;
+  return idleOnes.filter((s) => s.client === client).sort(byAge)[0] || idleOnes.sort(byAge)[0] || null;
+}
+
 async function makeRoom() {
-  if (!CONFIG.maxSessions || sessions.size < CONFIG.maxSessions) return;
-  const candidates = [...sessions.values()].filter((s) => !s.owned);
-  if (!candidates.length) {
+  if (!CONFIG.maxSessions || sessions.size < CONFIG.maxSessions) return null;
+  const client = currentClient();
+  const list = [...sessions.values()];
+  const victim = pickVictim(list, client);
+  if (!victim) {
+    const open = list.filter((s) => !s.owned);
+    if (!open.length) {
+      throw new Error(
+        `Стенд занят: ${sessions.size} сессий, и все заняты внутренними прогонами. ` +
+          'Дождитесь их окончания или поднимите LT_MAX_SESSIONS.',
+      );
+    }
+    const mine = open.filter((s) => s.client === client);
+    const ids = (mine.length ? mine : open).map((s) => `${s.id} (${safeUrl(s) || 'about:blank'})`).join(', ');
     throw new Error(
-      `Стенд занят: ${sessions.size} сессий, и все заняты внутренними прогонами. ` +
-        'Дождитесь их окончания или поднимите LT_MAX_SESSIONS.',
+      `Стенд занят: открыто ${sessions.size} из ${CONFIG.maxSessions} (LT_MAX_SESSIONS), и ко всем обращались последние ` +
+        `${Math.round(activeWindow() / 60000)} мин — рабочую сессию стенд не вытесняет. ` +
+        `${mine.length ? 'Ваши' : 'Открытые'}: ${ids}. Закройте ненужную через browser_close или поднимите LT_MAX_SESSIONS.`,
     );
   }
-  candidates.sort((a, b) => a.lastUsedMs - b.lastUsedMs);
-  await closeSession(candidates[0].id, 'lru');
+  const foreign = victim.client !== client;
+  const detail = `открыто ${sessions.size} из ${CONFIG.maxSessions}, ${foreign ? 'место понадобилось другому клиенту' : 'место понадобилось новой сессии того же клиента'}`;
+  const info = { id: victim.id, url: safeUrl(victim), idleMs: Date.now() - victim.lastUsedMs, foreign };
+  await closeSession(victim.id, 'lru', detail);
+  return info;
 }
 
 /**
@@ -322,14 +419,8 @@ async function sweep() {
   const now = Date.now();
   for (const session of [...sessions.values()]) {
     if (session.owned) continue;
-    if (!session.keepAlive && CONFIG.sessionIdleMs && now - session.lastUsedMs >= CONFIG.sessionIdleMs) {
-      await closeSession(session.id, 'idle');
-      continue;
-    }
-    const maxAge = session.keepAlive ? CONFIG.sessionKeepAliveMaxMs : CONFIG.sessionMaxAgeMs;
-    if (maxAge && now - session.createdMs >= maxAge) {
-      await closeSession(session.id, 'maxAge');
-    }
+    const { close } = sessionLifetime(session, now);
+    if (close) await closeSession(session.id, close);
   }
   await reapBrowsers();
 }
@@ -346,7 +437,7 @@ function startSweeper() {
 }
 
 export async function createSession(profileInput = {}, { owned = null, keepAlive = false } = {}) {
-  await makeRoom();
+  const displaced = await makeRoom();
   const profile = normalizeProfile(profileInput);
   const browserKey = browserCacheKey(profile.browser, profile.hostMap);
   const browser = await getBrowser(profile.browser, profile.hostMap);
@@ -393,6 +484,10 @@ export async function createSession(profileInput = {}, { owned = null, keepAlive
     needsAuth,
     /** Простой не закрывает сессию, возраст ограничен LT_SESSION_KEEPALIVE_MAX_MS. */
     keepAlive: Boolean(keepAlive),
+    /** Сессия MCP-транспорта, открывшая браузер: по ней выбирают жертву и разрешают "last". */
+    client: owned ? null : currentClient(),
+    /** Кого вытеснили ради этой сессии — browser_open скажет об этом в ответе. */
+    displaced,
   };
   /*
    * Страница падает и отдельно от браузера: тогда сессия числится живой, но мертва по сути.
@@ -414,13 +509,51 @@ export async function createSession(profileInput = {}, { owned = null, keepAlive
   attachCollectors(page, session);
   await installDownloads(page, session);
   sessions.set(id, session);
+  if (session.client) lastByClient.set(session.client, id);
   startSweeper();
   return session;
 }
 
-export function getSession(id) {
+/** Последняя открытая или тронутая сессия каждого клиента — для sessionId: "last". */
+const lastByClient = new Map();
+
+/**
+ * sessionId: "last" — сессия этого клиента, к которой обращались последней.
+ *
+ * Только своя и только однозначная: субагенты одного клиента ходят через одно подключение, и
+ * "last" при двух живых сессиях мог бы увести агента в соседнюю — тихо и с чужим логином.
+ * Поэтому при нескольких живых — отказ со списком, а не догадка.
+ */
+export function resolveSessionId(id, client = currentClient()) {
+  if (id !== 'last') return id;
+  const mine = [...sessions.values()].filter((s) => !s.owned && s.client === client);
+  if (mine.length === 1) return mine[0].id;
+  if (!mine.length) {
+    const past = lastByClient.get(client);
+    if (past && evicted.has(past)) throw sessionGone(past);
+    throw new Error('sessionId: "last" — у этого подключения нет открытых сессий. Откройте через browser_open и передайте её id.');
+  }
+  const ids = mine
+    .sort((a, b) => b.lastUsedMs - a.lastUsedMs)
+    .map((s) => `${s.id} (${safeUrl(s) || 'about:blank'})`)
+    .join(', ');
+  throw new Error(`sessionId: "last" неоднозначен: у подключения ${mine.length} сессий — ${ids}. Передайте id явно.`);
+}
+
+/** Сессия без отметки обращения и без ошибок — для служебных пометок в ответе. */
+export function peekSession(rawId) {
+  try {
+    return sessions.get(resolveSessionId(rawId)) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function getSession(rawId) {
+  const id = resolveSessionId(rawId);
   const session = sessions.get(id);
   if (!session) throw sessionGone(id);
+  if (session.client) lastByClient.set(session.client, id);
   /* Единственное место, где отмечается обращение: через getSession проходят все инструменты,
      берущие sessionId, и рассыпать отметки по ним значило бы рано или поздно забыть про одну. */
   session.lastUsedMs = Date.now();
@@ -510,6 +643,10 @@ export function listSessions() {
       createdAt: s.createdAt,
       /* Сколько сессия простаивает — по этому числу видно, какая закроется следующей. */
       idleMs: Date.now() - s.lastUsedMs,
+      ageMs: Date.now() - s.createdMs,
+      keepAlive: s.keepAlive,
+      expiresAt: expiresAt(s),
+      ...(s.client && s.client === currentClient() ? { mine: true } : {}),
       owned: s.owned,
       unsupported: s.unsupported,
       injections: (s.injections || []).length,
@@ -518,10 +655,16 @@ export function listSessions() {
   });
 }
 
-export async function closeSession(id, reason = 'closed') {
+/** Самый ранний срок закрытия, если сессию больше не трогать. */
+function expiresAt(session) {
+  const { deadlineAt } = sessionLifetime(session);
+  return Number.isFinite(deadlineAt) ? new Date(deadlineAt).toISOString() : null;
+}
+
+export async function closeSession(id, reason = 'closed', detail = null) {
   const session = sessions.get(id);
   if (!session) return false;
-  forget(session, reason);
+  forget(session, reason, detail);
   await session.context.close().catch(() => {});
   return true;
 }
@@ -592,10 +735,13 @@ export function motionFacts(session, { revealed = null } = {}) {
   return out;
 }
 
+/** Сколько исходного HTML держать на сессии: боевые каталоги бывают по мегабайту и больше. */
+const RAW_KEEP = 2 * 1024 * 1024;
+
 export async function gotoAndSettle(
   session,
   url,
-  { waitUntil = 'load', stabilizePage = true, timeout = CONFIG.defaultTimeout, animations = null } = {},
+  { waitUntil = 'load', stabilizePage = true, timeout = CONFIG.defaultTimeout, animations = null, bustAssets = false } = {},
 ) {
   let response = null;
   let timedOut = false;
@@ -640,6 +786,9 @@ export async function gotoAndSettle(
   let docAnswered = false;
   const pending = new Set();
   const page = session.page;
+  /* Пробить серверный кэш статики на этот переход: CSS и JS — со случайным параметром. */
+  const buster = bustAssets ? bustRoute() : null;
+  if (buster) await page.route('**/*', buster.handler);
   const onRequest = (request) => pending.add(request);
   const onDone = (request) => pending.delete(request);
   const onResponse = (res) => {
@@ -697,7 +846,8 @@ export async function gotoAndSettle(
         // Иначе признак «идёт свой переход» остался бы поднятым на всю жизнь сессии.
         session.navByTool = false;
         await settleFailed();
-        throw err;
+        const hint = isRefused(err.message) ? await connectionHint(url, { hostMap: session.profile.hostMap }).catch(() => null) : null;
+        throw hint ? new Error(`${err.message.split('\n')[0]}\n\n${hint}`) : err;
       }
     } else {
       timedOut = true;
@@ -709,13 +859,37 @@ export async function gotoAndSettle(
     page.off('requestfailed', onDone);
     page.off('response', onResponse);
     page.off('framenavigated', onFrame);
+    if (buster) await page.unroute('**/*', buster.handler).catch(() => {});
     if (cdp) {
       await cdp.send('Network.setCacheDisabled', { cacheDisabled: false }).catch(() => {});
       await cdp.detach().catch(() => {});
     }
   }
-  /* Ни байта ответа на документ — вопрос к серверу, а не к странице: проба скажет, что с ним. */
-  const hanging = timedOut && docAnswered ? [...pending].map((request) => sanitizeUrl(request.url())).slice(0, 5) : [];
+  /*
+   * Что держит load. Отзыв с 3abey: в pendingRequests значился сам документ, хотя DOM был
+   * отрисован целиком, а заметка винила аналитику. Документ числится висящим до конца тела
+   * (requestfinished), а ответившим — уже по заголовкам. Поэтому смотрим на readyState:
+   * loading — сервер не дописал тело, и это его вопрос; interactive или complete — документ
+   * разобран, висит что-то другое, а сам он из списка убирается.
+   */
+  let docBody = null;
+  let hanging = [];
+  if (timedOut && docAnswered) {
+    const readyState = await page.evaluate(() => document.readyState).catch(() => null);
+    const isDoc = (request) => {
+      try {
+        return request.isNavigationRequest() && request.frame() === page.mainFrame();
+      } catch {
+        return false;
+      }
+    };
+    const docPending = [...pending].some(isDoc);
+    if (docPending) docBody = readyState === 'loading' ? 'unfinished' : 'parsed';
+    hanging = [...pending]
+      .filter((request) => !(isDoc(request) && docBody === 'parsed'))
+      .slice(0, 5)
+      .map((request) => ({ url: sanitizeUrl(request.url()).slice(0, 200), type: request.resourceType() }));
+  }
   if (timedOut && !docAnswered) {
     /*
      * Ни байта ответа на документ — вопрос к серверу, а не к странице. Переход при этом всё ещё
@@ -759,6 +933,20 @@ export async function gotoAndSettle(
 
   /* Заголовки и редиректы нужны SEO-проверкам и живут только здесь: дальше Response недоступен. */
   session.lastResponse = await responseFacts(response);
+  /*
+   * Тело ответа как его прислал сервер, до исполнения JS. Нужно page_save с raw (сравнить
+   * то, что отдал сервер, с тем, что в DOM, без второго запроса с другими куками и другим
+   * ответом) и проверке вырезанных скриптов. Недописанное тело не ждём — его не будет.
+   */
+  if (response && docBody !== 'unfinished') {
+    const body = await response.text().catch(() => null);
+    if (body !== null) {
+      session.lastResponse.url = response.url();
+      session.lastResponse.body = body.length > RAW_KEEP ? body.slice(0, RAW_KEEP) : body;
+      if (body.length > RAW_KEEP) session.lastResponse.bodyTruncated = body.length;
+      session.lastResponse.tampering = scriptTampering(body);
+    }
+  }
 
   const status = session.lastResponse.status;
   const result = {
@@ -779,8 +967,8 @@ export async function gotoAndSettle(
        * где её нет.
        */
       result.reloadedNote = t({
-        ru: 'Кэш браузера на этот переход снят целиком, включая стили и скрипты. Если правка всё равно не видна — старое отдаёт сервер, а не браузер: перезапустите dev-сервер. Проверить: matched_rules покажет победившее правило вместе с файлом и строкой, из которых оно приехало.',
-        en: 'The browser cache was fully bypassed for this navigation, stylesheets and scripts included. If the edit is still not visible, the stale copy comes from the server rather than the browser: restart the dev server. To confirm: matched_rules shows the winning rule together with the file and line it arrived from.',
+        ru: 'Снят кэш браузера, и только он. Серверный кэш так не снять: dev-сервер держит кэш трансформации, nginx — open_file_cache, перед сайтом может стоять CDN. Если правка не видна — старое отдаёт сервер: смотрите staleAssets, browser_goto с bustAssets: true пробьёт кэш по адресу, matched_rules покажет файл и строку победившего правила.',
+        en: 'The browser cache was bypassed, and only that. A server-side cache is not touched this way: a dev server keeps a transform cache, nginx has open_file_cache, a CDN may sit in front. If the edit is not visible, the stale copy comes from the server: see staleAssets, browser_goto with bustAssets: true punches through a per-address cache, matched_rules shows the file and line of the winning rule.',
       });
     } else {
       result.cacheNote = t({
@@ -825,11 +1013,30 @@ export async function gotoAndSettle(
   if (timedOut) {
     result.navigationTimedOut = true;
     result.note = `Событие "${waitUntil}" не наступило за ${timeout} мс — проверки идут по тому, что отрисовано.`;
-    if (hanging.length) {
-      result.pendingRequests = hanging;
-      result.note += ' Документ пришёл, а load держат запросы из pendingRequests — обычно аналитика, чат или long-poll; для проверок вёрстки это не помеха.';
+    if (hanging.length) result.pendingRequests = hanging;
+    if (docBody === 'unfinished') {
+      result.note +=
+        ' Заголовки документа пришли, а тело сервер не дописал: document.readyState так и остался loading. Это вопрос к серверу — Content-Length больше настоящего тела, chunked без последнего куска, долгий хвост после flush.';
+    } else if (hanging.length) {
+      result.note += ' Документ разобран, а load держат запросы из pendingRequests — обычно аналитика, чат или long-poll; для проверок вёрстки это не помеха.';
     }
   }
+  /*
+   * Повторный заход — это перепроверка после правки. Тот же файл по адресу и с параметром:
+   * разные тела значат, что старое отдаёт кэш на сервере, и снятый кэш браузера ни при чём.
+   */
+  if ((repeat || buster) && !timedOut) {
+    const assets = ownAssets(session.logs.network.slice(logMark), session.page.url());
+    const stale = assets.length ? await assetFreshness(session.context.request, assets).catch(() => null) : null;
+    if (stale) {
+      result.staleAssets = stale;
+      result.staleAssetsNote = buster
+        ? 'Сервер отдаёт другую версию файла по тому же адресу; на этот переход файлы взяты с параметром, мимо кэша. Сбросьте кэш сервера (nginx open_file_cache, CDN) или смените версию в ссылке.'
+        : 'Сервер отдаёт другую версию файла по тому же адресу: по адресу с параметром тело другое. Старое лежит в кэше сервера (nginx open_file_cache, CDN, кэш dev-сервера), а не в браузере. Разово пробить — browser_goto с bustAssets: true.';
+    }
+  }
+  if (buster) result.bustedAssets = buster.hits();
+  if (session.lastResponse.tampering) result.scriptWarnings = session.lastResponse.tampering;
 
   const warnings = summarizeFailures(session.logs.network.slice(logMark));
   const stubCount = (stubbed?.images || 0) + (stubbed?.videos || 0);

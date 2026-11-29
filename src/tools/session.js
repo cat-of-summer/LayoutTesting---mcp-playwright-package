@@ -14,14 +14,17 @@ import {
   closeSession,
   getSession,
   listEvicted,
+  resolveSessionId,
   listSessions,
   gotoAndSettle,
   motionFacts,
   takeNavigationSince,
 } from '../browser/pool.js';
 import { captureFrames } from '../browser/frames.js';
-import { ACTIONS, perform } from '../browser/act.js';
-import { MAX_STEPS, runSteps } from '../browser/batch.js';
+import { ACTIONS, BUTTONS, perform } from '../browser/act.js';
+import { MAX_STEPS, parseSteps, runSteps } from '../browser/batch.js';
+import { applyVars, getScenario, listScenarios, removeScenario, saveScenario } from '../browser/scenarios.js';
+import { inlineImage } from '../checks/visual.js';
 import { takeDownloads } from '../browser/downloads.js';
 import { diffBoxes, settleBoxes } from '../browser/boxes.js';
 import { profileKey } from '../browser/profile.js';
@@ -61,6 +64,14 @@ export function register(server) {
         profile: session.profile,
         unsupported: session.unsupported,
         ...(session.keepAlive ? { keepAlive: true } : {}),
+        /* Вытеснили ради этой сессии — сказать открывшему: если жертва чужая, её хозяин увидит
+           причину в ошибке, а этот — что потолок уже рядом. */
+        ...(session.displaced
+          ? {
+              displaced: session.displaced,
+              displacedNote: `Стенд на потолке LT_MAX_SESSIONS (${CONFIG.maxSessions}): ради этой сессии закрыта ${session.displaced.id}${session.displaced.foreign ? ' другого клиента' : ' — ваша, давняя'}. Закрывайте ненужные через browser_close.`,
+            }
+          : {}),
       };
       /* Сказать сразу, а не ошибкой посреди работы: сессия, у которой агент ушёл писать код или
          гонять свой скрипт, закрывалась по простою, а про keepAlive он узнавал уже из ошибки. */
@@ -95,14 +106,15 @@ export function register(server) {
           .optional()
           .describe(d('Сохранить страницу в локальное зеркало сразу после перехода — дальше её можно разбирать, не трогая чужой сервер')),
         frames: z.number().optional().describe(d('Снять столько кадров viewport (до 12) сразу после commit, шаг 200 мс: стартовая анимация')),
+        bustAssets: z.boolean().optional().describe(d('CSS и JS страницы — со случайным параметром, мимо кэша сервера')),
       },
     },
-    async ({ sessionId, url, waitUntil, animations, save, frames }) => {
+    async ({ sessionId, url, waitUntil, animations, save, frames, bustAssets }) => {
       const session = getSession(sessionId);
       /* Серия кадров — до стабилизации: она бы остановила то, ради чего кадры снимают. Дальше
          обычный переход с разрешённым движением, чтобы страница осталась в честном состоянии. */
       const series = frames ? await captureFrames(session, url, { count: frames }) : null;
-      const navigation = await gotoAndSettle(session, url, { waitUntil, animations: series ? 'allow' : animations });
+      const navigation = await gotoAndSettle(session, url, { waitUntil, animations: series ? 'allow' : animations, bustAssets });
       if (series) navigation.frames = series;
       if (!save) return json(navigation);
 
@@ -116,11 +128,11 @@ export function register(server) {
     {
       title: t({ ru: 'Действие на странице', en: "Act on the page" }),
       description: t({
-        ru: 'Клик, ввод, клавиши (в том числе зажатые), касание, перетаскивание, наведение, прокрутка, выбор в списке, ожидание, выбор файлов и ответ на alert с confirm. Нужен, когда проверяемое состояние возникает только после действия: меню, вкладка, форма, логин, ход в игре. steps — пакет шагов одним вызовом, без задержки между ними; anchors — что сдвинулось. Подробности — help с tool: browser_act.',
-        en: "Click, type, keys (held ones too), tap, drag, hover, scroll, select an option, wait, pick files for upload or decide what to do with alert and confirm. Needed when the state you want to check only appears after an action: a menu, a tab, a form, a login, a move in a game. steps — a batch of steps in one call, with no delay between them; anchors — what shifted. Details — help with tool: browser_act.",
+        ru: 'Клик, ввод, клавиши и кнопки мыши (в том числе зажатые между шагами), касание, перетаскивание, ведение указателя, наведение, прокрутка, выбор в списке, ожидание, выбор файлов и ответ на alert с confirm. Нужен, когда проверяемое состояние возникает только после действия: меню, вкладка, форма, логин, ход в игре. steps — пакет шагов одним вызовом, без задержки между ними, с переходами (goto, reload), кадрами и проверками expect; save сохраняет пакет сценарием, scenario прогоняет его снова как тест; anchors — что сдвинулось. Подробности — help с tool: browser_act.',
+        en: "Click, type, keys and mouse buttons (held across steps too), tap, drag, pointer moves, hover, scroll, select an option, wait, pick files for upload or decide what to do with alert and confirm. Needed when the state you want to check only appears after an action: a menu, a tab, a form, a login, a move in a game. steps — a batch of steps in one call, with no delay between them, including navigation (goto, reload), frames and expect checks; save stores the batch as a scenario, scenario replays it as a test; anchors — what shifted. Details — help with tool: browser_act.",
       }),
       inputSchema: {
-        sessionId: z.string(),
+        sessionId: z.string().optional(),
         action: z.enum(ACTIONS).optional().describe(d('Не нужен при steps')),
         selector: z.string().optional().describe(d('Не нужен для scroll, dialog, клавиш и действий по координатам')),
         value: z
@@ -135,6 +147,7 @@ export function register(server) {
           .array(z.string())
           .optional()
           .describe(d('Для upload: пути к файлам относительно рабочего каталога стенда')),
+        button: z.enum(BUTTONS).optional().describe(d('Для down и up: кнопка мыши вместо клавиши')),
         x: z.number().optional().describe(d('Точка для click, tap, drag: от угла элемента при selector, иначе страницы. Для scroll — смещение')),
         y: z.number().optional().describe(d('То же по вертикали')),
         to: z
@@ -163,16 +176,41 @@ export function register(server) {
           .optional()
           .describe(
             t({
-              ru: `Пакет до ${MAX_STEPS} шагов подряд; поля шага — как у вызова, плюс action screenshot (name, selector, clip, fullPage, hide, mask, saveTo) и eval (expression)`,
-              en: `A batch of up to ${MAX_STEPS} steps in a row; step fields are those of the call, plus action screenshot (name, selector, clip, fullPage, hide, mask, saveTo) and eval (expression)`,
+              ru: `Пакет до ${MAX_STEPS} шагов подряд; поля шага — как у вызова, плюс screenshot (name, clip, fullPage, hide, unstick, inline, maxWidth, saveTo), eval и expect (expression), goto (url), reload`,
+              en: `A batch of up to ${MAX_STEPS} steps in a row; step fields are those of the call, plus screenshot (name, clip, fullPage, hide, unstick, inline, maxWidth, saveTo), eval and expect (expression), goto (url), reload`,
             }),
           ),
+        save: z.string().optional().describe(d('Сохранить steps сценарием под этим именем')),
+        scenario: z.string().optional().describe(d('Прогнать сохранённый сценарий; list — перечень, remove: имя — удалить')),
+        vars: z.record(z.string(), z.string()).optional().describe(d('Подстановки {{имя}} в шаги сценария')),
       },
     },
-    async ({ sessionId, anchors, settle, steps, ...step }) => {
+    async ({ sessionId, anchors, settle, steps, save, scenario, vars, ...step }) => {
+      /* Перечень и удаление сценариев сессии не требуют: это файлы стенда. */
+      if (scenario === 'list') return json({ scenarios: await listScenarios() });
+      if (scenario?.startsWith('remove:')) return json(await removeScenario(scenario.slice(7).trim()));
+      if (!sessionId) throw new Error('Нужен sessionId: без него — только scenario: "list" и "remove:имя".');
       const session = getSession(sessionId);
-      if (!steps && !step.action) throw new Error('Нужен action — или steps, пакет шагов.');
-      const act = () => (steps ? runSteps(session, steps) : perform(session, step));
+      const given = steps;
+      let script = null;
+      if (scenario) {
+        if (steps) throw new Error('scenario и steps вместе не передаются: либо сохранённый сценарий, либо свой пакет.');
+        const stored = await getScenario(scenario);
+        steps = stored.steps;
+        script = { scenario: stored.name, ...(stored.description ? { description: stored.description } : {}) };
+      }
+      if (steps && (vars || scenario)) steps = applyVars(steps, vars);
+      /* Сохраняется то, что передали, а не с подставленными vars: пароль в файл не попадает. */
+      if (save) {
+        if (!steps) throw new Error('save сохраняет steps: передайте пакет шагов.');
+        parseSteps(steps);
+        script = { ...(script || {}), saved: await saveScenario(save, given) };
+      }
+      if (!steps && !step.action) throw new Error('Нужен action — или steps, пакет шагов, или scenario.');
+      const act = async () => {
+        const payload = steps ? await runSteps(session, steps) : await perform(session, step);
+        return script ? { ...script, ...payload } : payload;
+      };
       if (!anchors?.length) return done(session, await act());
 
       /* Якоря снимаются после того, как страница затихла и до, и после: иначе в «до» попадёт
@@ -204,10 +242,11 @@ export function register(server) {
         expression: z.string().optional().describe(d('Выражение или тело функции. Не нужно, если скрипт вызывается по name')),
         name: z.string().optional().describe(d('Имя скрипта на стенде: с expression — сохранить и выполнить, без него — выполнить сохранённый')),
         urls: z.array(z.string()).optional().describe(d('Выполнить на каждой из этих страниц по очереди в текущей сессии')),
+        restore: z.boolean().optional().describe(d('С urls: вернуться на исходную страницу')),
         action: z.enum(['run', 'list', 'remove']).optional().describe(d('list — сохранённые скрипты, remove — удалить по name. По умолчанию run')),
       },
     },
-    async ({ sessionId, expression, name, urls, action = 'run' }) => {
+    async ({ sessionId, expression, name, urls, restore = false, action = 'run' }) => {
       if (action === 'list') return json({ scripts: await listScripts() });
       if (action === 'remove') {
         if (!name) throw new Error('Для remove нужен name.');
@@ -223,6 +262,7 @@ export function register(server) {
         /* Бюджет на страницу — доля общего предела: двадцать страниц не должны вытеснить друг друга. */
         const budget = Math.max(500, Math.floor(CONFIG.maxTextBytes / urls.length));
         const pages = [];
+        const origin = session.page.url();
         for (const url of urls) {
           try {
             const navigation = await gotoAndSettle(session, url);
@@ -241,11 +281,20 @@ export function register(server) {
             pages.push({ url, error: err.message.split('\n')[0] });
           }
         }
+        /* Возврат — новым переходом: открытый попап и заполненные поля так не вернуть, и об
+           этом сказано прямо, а не оставлено на удивление при следующем клике. */
+        let back = null;
+        if (restore && origin && origin !== 'about:blank') {
+          back = await gotoAndSettle(session, origin)
+            .then(() => `Сессия возвращена на ${origin} новым переходом: состояние страницы (попапы, поля, прокрутка) не восстановлено.`)
+            .catch((err) => `Вернуться на ${origin} не вышло: ${err.message.split('\n')[0]}`);
+        }
         takeNavigationSince(session);
+        const cut = pages.some((p) => p.truncated) ? ' Часть значений обрезана — верните нужные поля, а не узел целиком.' : '';
         return json({
           ...script,
           pages,
-          note: `Сессия осталась на последней странице: ${urls.at(-1)}.${pages.some((p) => p.truncated) ? ' Часть значений обрезана — верните нужные поля, а не узел целиком.' : ''}`,
+          note: `${back ?? `Сессия осталась на последней странице: ${urls.at(-1)}; вернуться — restore: true.`}${cut}`,
         });
       }
 
@@ -344,6 +393,10 @@ export function register(server) {
           .boolean()
           .optional()
           .describe(d('Записывать совпавшие запросы: метод, адрес, заголовки и тело. У multipart — состав полей и имена файлов')),
+        resourceTypes: z
+          .array(z.string())
+          .optional()
+          .describe(d('Только эти типы ресурсов; без pattern — на всех адресах. Отключить медиа: ["image","media"]')),
         id: z.string().optional().describe(d('Для requests: показать записи только этого правила')),
         limit: z.number().optional().describe(d('Для requests: сколько последних записей показать. По умолчанию 20')),
       },
@@ -380,7 +433,7 @@ export function register(server) {
       }),
       inputSchema: { sessionId: z.string() },
     },
-    async ({ sessionId }) => json({ closed: await closeSession(sessionId) }),
+    async ({ sessionId }) => json({ closed: await closeSession(resolveSessionId(sessionId)) }),
   );
 
   server.registerTool(
@@ -395,11 +448,12 @@ export function register(server) {
         sessionId: z.string().optional().describe(d('Не нужен только для action: list')),
         action: z.enum(['get', 'set', 'clear', 'export', 'import', 'list']).optional().describe(d('По умолчанию get')),
         scope: z.enum(['cookies', 'local', 'session', 'all']).optional().describe(d('По умолчанию all')),
-        name: z.string().optional().describe(d('Ключ для set в local и session; имя файла для export и import')),
+        name: z.string().optional().describe(d('Ключ для set в local и session; имя файла для export и import; для get со scope: cookies — имя куки')),
         value: z.string().optional().describe(d('Значение для set. Для cookies — JSON: объект или массив куки')),
+        domain: z.string().optional().describe(d('Для get: куки только этого домена и поддоменов')),
       },
     },
-    async ({ sessionId, action = 'get', scope = 'all', name, value }) => {
+    async ({ sessionId, action = 'get', scope = 'all', name, value, domain }) => {
       if (action === 'list') return json({ dir: DIRS.state, states: await listStates() });
       if (!sessionId) throw new Error('Нужен sessionId.');
       const session = getSession(sessionId);
@@ -417,7 +471,7 @@ export function register(server) {
         case 'clear':
           return json(await clearStorage(session, scope));
         default:
-          return json(await getStorage(session, scope));
+          return json(await getStorage(session, scope, { domain, name }));
       }
     },
   );
@@ -474,13 +528,21 @@ async function done(session, payload) {
   /* Пакет, оборванный на шаге, — ошибка вызова, но с выполненными шагами в ответе: иначе
      агент повторил бы их вслепую по уже изменённой странице. */
   const failed = Boolean(payload.failed);
+  const { inline, ...rest } = payload;
   const result = json({
     ok: !failed,
-    ...payload,
+    ...rest,
     url: session.page.url(),
     ...(navigated ? { navigatedSince: navigated } : {}),
     ...(downloads ?? {}),
   });
+  /* Кадры шагов с inline — в ответ сразу, без read_artifact на каждый. */
+  for (const frame of inline || []) {
+    const img = await inlineImage(frame.path, frame.maxWidth || 900).catch(() => null);
+    if (!img) continue;
+    result.content.push({ type: 'text', text: `Шаг ${frame.i}: кадр${img.cropped ? ' (обрезан по высоте, целиком — по url)' : ''}` });
+    result.content.push({ type: 'image', data: img.data, mimeType: img.mimeType });
+  }
   return failed ? { ...result, isError: true } : result;
 }
 

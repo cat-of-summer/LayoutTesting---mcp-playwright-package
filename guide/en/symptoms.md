@@ -78,3 +78,9 @@ A quick-choice table: what you came with and what to look at it with.
 | Unclear how an animation moves in the design | `motion_frames` |
 | The animation on the page differs from the design | `motion_frames` with `url` |
 | A Swiper or Vue warning in the console | `page_logs`: `likelyDefects` |
+| Tabs or buttons do nothing, and the console is clean | `page_logs`: `scriptTampering` — the server (WAF) cut a script out |
+| What causes the horizontal scroll | `layout_audit`: `documentOverflow.culprits` |
+| A CSS edit is not visible after `reloaded: true` | `browser_goto`: `staleAssets`, then `bustAssets: true` |
+| The header overlaps the content of a full shot | `screenshot` with `unstick: true` |
+| A click went elsewhere, the next step waits in vain | `browser_act`: `hitElsewhere` in the click answer |
+| Where is the element with this text, which file has the rule | `page_find`, with `in: "sources"` for CSS and JS |
