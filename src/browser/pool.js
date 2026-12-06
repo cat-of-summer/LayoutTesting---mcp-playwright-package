@@ -792,9 +792,20 @@ export async function gotoAndSettle(
   let docAnswered = false;
   const pending = new Set();
   const page = session.page;
-  /* Пробить серверный кэш статики на этот переход: CSS и JS — со случайным параметром. */
-  const buster = bustAssets ? bustRoute() : null;
-  if (buster) await page.route('**/*', buster.handler);
+  /*
+   * Пробить серверный кэш статики: свои CSS и JS — со случайным параметром. Перехват живёт до
+   * следующего перехода, чтобы чанки, догруженные после load, пришли той же сборки; прежний
+   * снимается здесь же. Почему на контексте — в bustRoute.
+   */
+  if (session.buster) {
+    await session.context.unroute('**/*', session.buster.handler).catch(() => {});
+    session.buster = null;
+  }
+  const buster = bustAssets ? bustRoute(page, url) : null;
+  if (buster) {
+    await session.context.route('**/*', buster.handler);
+    session.buster = buster;
+  }
   const onRequest = (request) => pending.add(request);
   const onDone = (request) => pending.delete(request);
   const onResponse = (res) => {
@@ -865,7 +876,6 @@ export async function gotoAndSettle(
     page.off('requestfailed', onDone);
     page.off('response', onResponse);
     page.off('framenavigated', onFrame);
-    if (buster) await page.unroute('**/*', buster.handler).catch(() => {});
     if (cdp) {
       await cdp.send('Network.setCacheDisabled', { cacheDisabled: false }).catch(() => {});
       await cdp.detach().catch(() => {});
@@ -1037,7 +1047,7 @@ export async function gotoAndSettle(
     if (stale) {
       result.staleAssets = stale;
       result.staleAssetsNote = buster
-        ? 'Сервер отдаёт другую версию файла по тому же адресу; на этот переход файлы взяты с параметром, мимо кэша. Сбросьте кэш сервера (nginx open_file_cache, CDN) или смените версию в ссылке.'
+        ? 'Сервер отдаёт другую версию файла по тому же адресу; до следующего перехода свои CSS и JS берутся с параметром, мимо кэша. Сбросьте кэш сервера (nginx open_file_cache, CDN) или смените версию в ссылке.'
         : 'Сервер отдаёт другую версию файла по тому же адресу: по адресу с параметром тело другое. Старое лежит в кэше сервера (nginx open_file_cache, CDN, кэш dev-сервера), а не в браузере. Разово пробить — browser_goto с bustAssets: true.';
     }
   }

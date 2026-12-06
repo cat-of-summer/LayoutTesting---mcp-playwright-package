@@ -106,7 +106,7 @@ export function register(server) {
           .optional()
           .describe(d('Сохранить страницу в локальное зеркало сразу после перехода — дальше её можно разбирать, не трогая чужой сервер')),
         frames: z.number().optional().describe(d('Снять столько кадров viewport (до 12) сразу после commit, шаг 200 мс: стартовая анимация')),
-        bustAssets: z.boolean().optional().describe(d('CSS и JS страницы — со случайным параметром, мимо кэша сервера')),
+        bustAssets: z.boolean().optional().describe(d('Свои CSS и JS страницы — со случайным параметром, мимо кэша сервера, до следующего перехода')),
       },
     },
     async ({ sessionId, url, waitUntil, animations, save, frames, bustAssets }) => {

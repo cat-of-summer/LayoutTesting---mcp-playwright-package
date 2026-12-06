@@ -10,8 +10,8 @@
  * - assetFreshness — сравнить файл по его адресу и по адресу с случайным параметром: разные
  *   тела значат, что сервер (или прокси перед ним) кэширует ответ по полному адресу и отдаёт
  *   старую версию;
- * - bustRoute — на один переход дописать случайный параметр ко всем CSS и JS страницы, чтобы
- *   пробить такой кэш, не трогая сервер.
+ * - bustRoute — до следующего перехода дописывать случайный параметр к своим CSS и JS страницы,
+ *   чтобы пробить такой кэш, не трогая сервер.
  */
 import { createHash } from 'node:crypto';
 
@@ -83,15 +83,42 @@ export async function assetFreshness(request, urls) {
   return stale.length ? stale : null;
 }
 
-/** Разовый перехват: CSS и JS страницы — с параметром, мимо кэша по адресу. */
-export function bustRoute() {
+const originOf = (url) => {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Перехват на переход: свои CSS и JS — с параметром, мимо кэша по адресу.
+ *
+ * Ставится на контекст (context.route), а не на страницу, и живёт до следующего перехода
+ * инструментом. Иначе он ломал скрипты страницы:
+ * - правила browser_route стоят на странице и срабатывают раньше контекста, поэтому подмена
+ *   (fulfill, file, block) остаётся в силе; со страничным перехватом его route.continue уводил
+ *   запрос на сервер мимо подмены;
+ * - только свой сайт: подписанная ссылка CDN (S3, токен в query) на лишний параметр отвечает
+ *   403, и чужой скрипт не загружался;
+ * - до следующего перехода, а не до load: снятый сразу перехват отдавал ленивые чанки
+ *   (import() после загрузки) по старому адресу, и свежий main.js получал чанк старой сборки.
+ *
+ * Свой сайт — origin адреса перехода (target) или текущего адреса страницы: после редиректа
+ * или клика по ссылке страница уже на другом.
+ */
+export function bustRoute(page, target) {
   const token = Math.random().toString(36).slice(2, 10);
+  const targetOrigin = originOf(target);
   let hits = 0;
   const handler = async (route, request) => {
     const type = request.resourceType();
-    if ((type !== 'stylesheet' && type !== 'script') || !/^https?:/.test(request.url())) return route.fallback();
+    const url = request.url();
+    const origin = originOf(url);
+    const own = origin && (origin === targetOrigin || origin === originOf(page.url()));
+    if ((type !== 'stylesheet' && type !== 'script') || !/^https?:/.test(url) || !own) return route.fallback();
     hits += 1;
-    return route.continue({ url: withBuster(request.url(), token) });
+    return route.fallback({ url: withBuster(url, token) });
   };
   return { handler, hits: () => hits };
 }

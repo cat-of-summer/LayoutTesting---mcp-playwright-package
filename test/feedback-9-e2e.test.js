@@ -89,6 +89,34 @@ test.before(async () => {
       res.writeHead(200, { 'Content-Type': 'text/css' });
       return res.end(fresh ? '#p{color:rgb(0, 128, 0)}' : '#p{color:rgb(255, 0, 0)}');
     }
+    if (url === '/bust.html') {
+      /* localhost и 127.0.0.1 — разные origin: чужой «CDN» на том же сервере. */
+      const cdn = `http://localhost:${server.address().port}`;
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(`${head}<link rel="stylesheet" href="/s.css?mtime=1"><p id="p">Текст</p>
+        <script src="/classic.js"></script>
+        <script src="${cdn}/signed.js?sig=abc"></script>
+        <script type="module" src="/main.js"></script>`);
+    }
+    if (['/classic.js', '/signed.js', '/main.js', '/dep.js', '/lazy.js'].includes(url)) {
+      const params = new URLSearchParams(query);
+      /* Подписанная ссылка: лишний параметр — 403, как у S3 и CDN с токеном. */
+      if (url === '/signed.js' && [...params.keys()].join() !== 'sig') {
+        res.writeHead(403);
+        return res.end();
+      }
+      /* Сборка с версией: без параметра кэш сервера отдаёт старую. */
+      const build = params.has('_lt') ? 'new' : 'old';
+      const js = {
+        '/classic.js': 'window.classicOk = "server";',
+        '/signed.js': 'window.signedOk = true;',
+        '/main.js': "import { v } from './dep.js'; window.mainBuild = v; window.dyn = () => import('./lazy.js').then((m) => m.v);",
+        '/dep.js': `export const v = '${build}';`,
+        '/lazy.js': `export const v = '${build}';`,
+      }[url];
+      res.writeHead(200, { 'Content-Type': 'text/javascript' });
+      return res.end(js);
+    }
     if (url === '/endless.html') {
       /* Заголовки и половина тела, а конца нет: Content-Length обещает больше. */
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': '100000' });
@@ -241,6 +269,24 @@ test('кэш сервера по адресу: повторный заход п�
   assert.ok(busted.bustedAssets >= 1);
   const { body: color } = await call('browser_eval', { sessionId, expression: 'getComputedStyle(p).color' });
   assert.equal(color.value, 'rgb(0, 128, 0)', 'с параметром пришла свежая версия');
+});
+
+test('bustAssets не ломает скрипты: чужой сайт без параметра, подмена browser_route в силе, ленивый чанк той же сборки', options, async () => {
+  const state = '(async () => [window.classicOk, window.signedOk ?? false, window.mainBuild, await window.dyn()])()';
+  await call('browser_route', { sessionId, pattern: '**/classic.js', handler: 'fulfill', contentType: 'text/javascript', body: 'window.classicOk = "mock";' });
+  try {
+    const { body } = await call('browser_goto', { sessionId, url: `${base}/bust.html`, bustAssets: true });
+    assert.equal(body.bustedAssets, 3, 's.css, main.js и dep.js; подменённый classic.js и чужой signed.js не тронуты');
+    const { body: after } = await call('browser_eval', { sessionId, expression: state });
+    assert.deepEqual(after.value, ['mock', true, 'new', 'new'], 'чанк после load — той же сборки, что main.js');
+  } finally {
+    await call('browser_route', { sessionId, action: 'clear' });
+  }
+
+  const { body: plain } = await call('browser_goto', { sessionId, url: `${base}/bust.html` });
+  assert.equal(plain.bustedAssets, undefined);
+  const { body: again } = await call('browser_eval', { sessionId, expression: state });
+  assert.deepEqual(again.value, ['server', true, 'old', 'old'], 'следующий переход без bustAssets снимает перехват');
 });
 
 test('page_find: по тексту — самый глубокий носитель, по исходникам — файл и строка', options, async () => {

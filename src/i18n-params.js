@@ -411,8 +411,8 @@ const EN = {
   'Выполнить на каждой из этих страниц по очереди в текущей сессии': 'Run on each of these pages in turn in the current session',
   'list — сохранённые скрипты, remove — удалить по name. По умолчанию run': 'list — the saved scripts, remove — delete by name. run by default',
   'Вложить кадр кусками в натуральную величину — мелкие дефекты видны без clip по частям': 'Embed the frame in full-size pieces — small defects are visible without clipping part by part',
-  "CSS и JS страницы — со случайным параметром, мимо кэша сервера":
-    "The page CSS and JS with a random parameter, past the server cache",
+  "Свои CSS и JS страницы — со случайным параметром, мимо кэша сервера, до следующего перехода":
+    "The site own CSS and JS with a random parameter, past the server cache, until the next navigation",
   "Для down и up: кнопка мыши вместо клавиши":
     "For down and up: a mouse button instead of a key",
   "Сохранить steps сценарием под этим именем":
