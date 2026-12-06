@@ -15,15 +15,14 @@
 import { LANG } from './i18n.js';
 
 const EN = {
-  'Узел: ссылка figma.com или запись ключ:id. Без него нужен url: снимается движение самой страницы': 'A node: a figma.com link or a key:id record. Without it url is required: the motion of the page itself is captured',
-  'Только без figma: сколько мс снимать после триггера. По умолчанию 1500': 'Without figma only: how many ms to capture after the trigger. Default 1500',
-  'Только без figma: ширина окна, px. По умолчанию 1440': 'Without figma only: window width, px. Default 1440',
-  'Блок с его потомками, чьи находки списать': 'The block, with its descendants, whose findings to waive',
-  'Почему это ложное срабатывание именно здесь': 'Why this is a false positive right here',
-  'Только эти правила axe, например color-contrast. Без поля — все': 'Only these axe rules, for example color-contrast. Without the field: all',
-  'Только эти категории. Без поля — все': 'Only these categories. Without the field: all',
-  'Списать известные ложные срабатывания: находки внутри селектора уходят из отчёта и счётчиков, а в ответе остаётся ignored с причиной и числом':
-    'Waive known false positives: findings inside the selector leave the report and the counters, and the answer keeps ignored with the reason and the count',
+  'Узел: ссылка figma.com или ключ:id. Без него нужен url': 'A node: a figma.com link or key:id. Without it url is required',
+  'Без figma: сколько мс снимать. По умолчанию 1500': 'Without figma: how many ms to capture. Default 1500',
+  'Без figma: ширина окна, px. По умолчанию 1440': 'Without figma: window width, px. Default 1440',
+  'Блок с потомками': 'The block with its descendants',
+  'Почему это ложное срабатывание': 'Why this is a false positive',
+  'Правила axe, например color-contrast': 'Axe rules, for example color-contrast',
+  'Категории': 'Categories',
+  'Списать ложные срабатывания блока; в ответе останется ignored с причиной': 'Waive false positives of a block; the answer keeps ignored with the reason',
   'Конечное состояние, если у узла несколько переходов': 'The end state when the node has several transitions',
   'Кадров в секунду. По умолчанию 12': 'Frames per second. Default 12',
   'Сколько переходов цепочки снять подряд. По умолчанию 1': 'How many transitions of the chain to capture in a row. Default 1',

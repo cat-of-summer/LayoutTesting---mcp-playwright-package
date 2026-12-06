@@ -1899,10 +1899,10 @@ export function register(server) {
         en: 'Motion frame by frame at a given fps on a controlled clock. With figma — a prototype transition: the real player, a contact sheet and numeric tracks (layer, property, value per frame); with figma and url the page is captured at the same moments and motion differences are reported. Without figma, with url alone — the motion of the page itself after a trigger (click, hover, scroll): frames of the selector block, a contact sheet and a measurement of when the picture changed (firstChangeMs, lastChangeMs); there are no numeric tracks. The logic of a slider, an accordion and states is checked by interaction_audit.',
       }),
       inputSchema: {
-        figma: z.string().optional().describe(d('Узел: ссылка figma.com или запись ключ:id. Без него нужен url: снимается движение самой страницы')),
+        figma: z.string().optional().describe(d('Узел: ссылка figma.com или ключ:id. Без него нужен url')),
         to: z.string().optional().describe(d('Конечное состояние, если у узла несколько переходов')),
-        durationMs: z.number().min(100).max(5000).optional().describe(d('Только без figma: сколько мс снимать после триггера. По умолчанию 1500')),
-        width: z.number().optional().describe(d('Только без figma: ширина окна, px. По умолчанию 1440')),
+        durationMs: z.number().min(100).max(5000).optional().describe(d('Без figma: сколько мс снимать. По умолчанию 1500')),
+        width: z.number().optional().describe(d('Без figma: ширина окна, px. По умолчанию 1440')),
         fps: z.number().min(1).max(60).optional().describe(d('Кадров в секунду. По умолчанию 12')),
         steps: z.number().min(1).max(8).optional().describe(d('Сколько переходов цепочки снять подряд. По умолчанию 1')),
         player: z.boolean().optional().describe(d('false — только числовые треки, без плеера')),
