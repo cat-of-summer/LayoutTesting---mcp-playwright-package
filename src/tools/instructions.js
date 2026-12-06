@@ -82,10 +82,10 @@ const HINTS = [
     groups: ['visual'],
     ru: `- «покажи, как выглядит», «сделай скриншот», «сравни с макетом» — screenshot, compare_pages
   (попиксельно), compare_layout (по DOM, когда тексты и картинки различаются); «отдай кадр файлом» —
-  screenshot с saveTo: копия ложится в папку хоста (EXPORTS_DIR), скачивать по url не нужно;`,
+  screenshot с saveTo: копия ложится в папку выгрузки стенда (EXPORTS_DIR), не в проект: оттуда в проект её переносят отдельной командой;`,
     en: `- "show me how it looks", "take a screenshot", "compare against the mockup" — screenshot,
   compare_pages (pixel diff), compare_layout (DOM diff, when texts and images differ); "give me the
-  frame as a file" — screenshot with saveTo: the copy lands in the host folder (EXPORTS_DIR), no download;`,
+  frame as a file" — screenshot with saveTo: the copy lands in the stand export folder (EXPORTS_DIR), not in the project: a separate command moves it there;`,
   },
   {
     groups: ['a11y'],

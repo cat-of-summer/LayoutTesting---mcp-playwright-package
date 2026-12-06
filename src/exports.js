@@ -168,6 +168,8 @@ export async function exportFile(source, saveTo, { url = null, dir = DIRS.export
   return {
     path: inside,
     hostPath: root ? `${root}/${inside}` : null,
+    /* Папка выгрузки — не проект: без этой строки «сохранено» читается как «лежит в репозитории». */
+    projectNote: 'Файл лежит в папке выгрузки стенда, а не в проекте: в проект его переносят отдельной командой (cp или copy из hostPath).',
     ...(windows ? { windowsPath: `${windows.replace(/\/+$/, '')}/${inside}` } : {}),
     ...(root && !isHostAbsolute(root)
       ? {

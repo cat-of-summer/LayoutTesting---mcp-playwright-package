@@ -23,6 +23,7 @@ import { getProfile, saveEphemeralProfile } from './browser/profiles.js';
 import { usageLog, usageLogged, sessionFields } from './usage/log.js';
 import { withClient } from './browser/client.js';
 import { expiryWarning, peekSession } from './browser/pool.js';
+import { navigationErrorHint } from './browser/response.js';
 
 /**
  * Строка журнала на каждый вызов: имя, длительность, куча до и после.
@@ -260,10 +261,13 @@ export function installProtocolPatches(mcp, { toolset = null, standVersion = nul
       withClient(extra?.sessionId, async () =>
         withExpiry(
           request,
-          await usageLogged(ctx, request, extra, () => logged(request, () => foldLegacyConditions(request, extra, originalCall)), {
-            log,
-            legacyKeys: legacyKeysOf(request),
-          }),
+          withConnectionHint(
+            request,
+            await usageLogged(ctx, request, extra, () => logged(request, () => foldLegacyConditions(request, extra, originalCall)), {
+              log,
+              legacyKeys: legacyKeysOf(request),
+            }),
+          ),
         ),
       ),
     );
@@ -272,6 +276,24 @@ export function installProtocolPatches(mcp, { toolset = null, standVersion = nul
   installUsageHooks(server, handlers, ctx, log);
 
   return { patched: Boolean(originalList && originalCall) };
+}
+
+/**
+ * Рецепт адресации в ответ любого инструмента, который по url не достучался до localhost.
+ *
+ * browser_goto подсказывает сам, а pa11y, Lighthouse, validate_html, site_files и crawl
+ * ходят на адрес в обход сессии и отвечали голым «fetch failed». Рецепт про host.docker.internal
+ * должен стоять в самой ошибке, а не в справке, которую читают после трёх неудачных попыток.
+ */
+const UNREACHABLE = /fetch failed|ECONNREFUSED|ERR_CONNECTION_REFUSED|ERR_NAME_NOT_RESOLVED|ENOTFOUND|NS_ERROR_CONNECTION_REFUSED|Could not connect/i;
+
+export function withConnectionHint(request, result) {
+  const url = request?.params?.arguments?.url;
+  if (typeof url !== 'string' || !result?.isError || !Array.isArray(result.content)) return result;
+  const message = result.content.map((part) => part?.text ?? '').join(' ');
+  if (!UNREACHABLE.test(message) || /host\.docker\.internal/.test(message)) return result;
+  const hint = navigationErrorHint('ECONNREFUSED', url);
+  return hint ? { ...result, content: [...result.content, { type: 'text', text: hint }] } : result;
 }
 
 /**

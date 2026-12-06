@@ -5,7 +5,7 @@
 import { alignmentAudit } from './alignment.js';
 
 function collectLayoutIssues(options) {
-  const { minTarget, contrastRatio, maxItems: shownMax, categories, include, exclude, frozen, inkMargin = 8, overlapIgnore = null, outsideTotal: OUTSIDE_TOTAL = [] } = options;
+  const { minTarget, contrastRatio, maxItems: shownMax, categories, include, exclude, frozen, inkMargin = 8, overlapIgnore = null, ignore = null, outsideTotal: OUTSIDE_TOTAL = [] } = options;
   /*
    * Потолок сбора и потолок показа — разные числа.
    *
@@ -17,7 +17,18 @@ function collectLayoutIssues(options) {
   const COLLECT_CAP = 500;
   const maxItems = Math.max(shownMax, COLLECT_CAP);
 
+  /* Какие элементы стоят за выданным селектором: путь усечён и не уникален, по нему узел не найти заново, а ignore должен знать, кого списывает. */
+  const pathEls = new Map();
   const cssPath = (el) => {
+    const path = cssPathOf(el);
+    if (path) {
+      const list = pathEls.get(path);
+      if (list) list.push(el);
+      else pathEls.set(path, [el]);
+    }
+    return path;
+  };
+  const cssPathOf = (el) => {
     if (!el || el.nodeType !== 1) return '';
     if (el.id) return `#${CSS.escape(el.id)}`;
     const parts = [];
@@ -377,9 +388,38 @@ function collectLayoutIssues(options) {
       : `; в пределах scale 0.5 и сдвига на полкартинки чисто с отступом ${clearance.margin}px не становится — разводите вёрсткой`;
   };
 
+  /*
+   * Цвет любой записи CSS в sRGB. Браузер отдаёт вычисленный oklch(), lab(), color-mix() и
+   * color(display-p3 ...) как есть, а не в rgb(): разбор одного rgb() молча считал такой фон
+   * белым, и текст на нём получал чужой контраст. Не-rgb значение красим пикселем холста:
+   * он приводит к sRGB сам, с обрезкой по гамме, как и экран.
+   */
+  const colorCache = new Map();
+  let colorCtx = null;
+  const viaCanvas = (value) => {
+    if (colorCache.has(value)) return colorCache.get(value);
+    let out = null;
+    try {
+      colorCtx ||= Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d', { willReadFrequently: true });
+      const paint = (base) => {
+        colorCtx.clearRect(0, 0, 1, 1);
+        colorCtx.fillStyle = base;
+        colorCtx.fillStyle = value;
+        colorCtx.fillRect(0, 0, 1, 1);
+        return Array.from(colorCtx.getImageData(0, 0, 1, 1).data);
+      };
+      const onBlack = paint('#000000');
+      /* Негодная запись оставляет прежний fillStyle: на двух основах результаты расходятся. */
+      if (onBlack.join() === paint('#ffffff').join()) out = { r: onBlack[0], g: onBlack[1], b: onBlack[2], a: onBlack[3] / 255 };
+    } catch {
+      out = null;
+    }
+    colorCache.set(value, out);
+    return out;
+  };
   const parseColor = (value) => {
-    const m = /rgba?\(([^)]+)\)/.exec(value || '');
-    if (!m) return null;
+    const m = /^\s*rgba?\(([^)]+)\)\s*$/.exec(value || '');
+    if (!m) return value && !/^\s*(transparent|currentcolor|inherit)?\s*$/i.test(value) ? viaCanvas(value.trim()) : null;
     const parts = m[1].split(/[,\s/]+/).filter(Boolean).map(Number);
     return { r: parts[0], g: parts[1], b: parts[2], a: parts.length > 3 ? parts[3] : 1 };
   };
@@ -392,10 +432,39 @@ function collectLayoutIssues(options) {
     return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
   };
 
-  const effectiveBackground = (el) => {
+  const solidBackground = (el) => {
     let node = el;
     while (node && node.nodeType === 1) {
       const c = parseColor(getComputedStyle(node).backgroundColor);
+      if (c && c.a > 0.5) return c;
+      node = node.parentElement;
+    }
+    return { r: 255, g: 255, b: 255, a: 1 };
+  };
+
+  /*
+   * Фон под текстом. Градиент даёт не один цвет, а набор: контраст обязан держаться на каждой
+   * его опорной точке, поэтому возвращается stops, и вердикт берётся по худшей. Раньше градиент
+   * пропускался, и кнопка с градиентом мерилась по цвету страницы за ней.
+   */
+  const GRADIENT_COLOR = /(?:rgba?|hsla?|oklch|oklab|lab|lch|color|color-mix)\((?:[^()]|\([^()]*\))*\)|#[0-9a-f]{3,8}\b/gi;
+  const blendOver = (c, base) => ({
+    r: Math.round(c.r * c.a + base.r * (1 - c.a)),
+    g: Math.round(c.g * c.a + base.g * (1 - c.a)),
+    b: Math.round(c.b * c.a + base.b * (1 - c.a)),
+    a: 1,
+  });
+  const effectiveBackground = (el) => {
+    let node = el;
+    while (node && node.nodeType === 1) {
+      const s = getComputedStyle(node);
+      const image = s.backgroundImage || '';
+      if (image.includes('gradient(') && !image.includes('url(')) {
+        const base = solidBackground(node);
+        const stops = (image.match(GRADIENT_COLOR) || []).map(parseColor).filter(Boolean).map((c) => (c.a >= 0.999 ? c : blendOver(c, base)));
+        if (stops.length) return { ...stops[0], stops };
+      }
+      const c = parseColor(s.backgroundColor);
       if (c && c.a > 0.5) return c;
       node = node.parentElement;
     }
@@ -668,7 +737,9 @@ function collectLayoutIssues(options) {
         }
         const fg = overImage ? null : parseColor(style.color);
         if (fg && fg.a > 0.5) {
-          const bg = effectiveBackground(el);
+          const found = effectiveBackground(el);
+          const worst = found.stops ? found.stops.reduce((a, b) => (contrast(fg, b) < contrast(fg, a) ? b : a)) : found;
+          const bg = worst;
           const ratio = contrast(fg, bg);
           const size = parseFloat(style.fontSize) || 16;
           const bold = Number(style.fontWeight) >= 700;
@@ -682,6 +753,7 @@ function collectLayoutIssues(options) {
               required,
               color: style.color,
               background: `rgb(${bg.r}, ${bg.g}, ${bg.b})`,
+              ...(found.stops ? { gradient: true } : {}),
               fontSize: style.fontSize,
             });
           }
@@ -1390,6 +1462,33 @@ function collectLayoutIssues(options) {
     }
   }
 
+  /*
+   * Списанные находки: известные ложные срабатывания, названные человеком с причиной. Находка
+   * уходит из категории и из счётчиков, но в ответе остаётся строка ignored с числом списанного:
+   * тихо пропавшая проверка хуже шумной.
+   */
+  const ignored = [];
+  for (const rule of ignore || []) {
+    let roots;
+    try {
+      roots = Array.from(document.querySelectorAll(rule.selector));
+    } catch {
+      ignored.push({ selector: rule.selector, reason: rule.reason, error: 'селектор не разобран', removed: {} });
+      continue;
+    }
+    const hit = { selector: rule.selector, reason: rule.reason, matched: roots.length, removed: {} };
+    for (const [key, value] of Object.entries(issues)) {
+      if (!Array.isArray(value) || (rule.categories?.length && !rule.categories.includes(key))) continue;
+      issues[key] = value.filter((item) => {
+        const els = typeof item?.selector === 'string' ? pathEls.get(item.selector) : null;
+        if (!els?.length || !els.every((el) => roots.some((root) => root === el || root.contains(el)))) return true;
+        hit.removed[key] = (hit.removed[key] || 0) + 1;
+        return false;
+      });
+    }
+    ignored.push(hit);
+  }
+
   const counts = Object.fromEntries(
     Object.entries(issues).map(([k, v]) => [k, Array.isArray(v) ? v.length : v ? 1 : 0]),
   );
@@ -1495,6 +1594,7 @@ function collectLayoutIssues(options) {
     ...(exemptTotal ? { exempt: { tinyTargets: tinyExempt } } : {}),
     ...(countsCapped.length ? { countsCapped: `Сбор остановлен на ${COLLECT_CAP}: ${countsCapped.join(', ')} — настоящее число больше.` } : {}),
     ...(motion ? { motion } : {}),
+    ...(ignored.length ? { ignored } : {}),
     ...(wanted ? { categories: [...wanted] } : {}),
     /* Сужение показываем в ответе: иначе пустой отчёт по опечатке в селекторе не отличить
        от пустого отчёта по здоровой странице. */
@@ -1540,7 +1640,7 @@ const ALIGNMENT_NOTE =
 
 export async function layoutAudit(
   page,
-  { minTarget = 24, contrastRatio = 4.5, maxItems = 50, categories = null, include = null, exclude = null, frozen = false, inkMargin = 8, overlapIgnore = null, alignment = true } = {},
+  { minTarget = 24, contrastRatio = 4.5, maxItems = 50, categories = null, include = null, exclude = null, frozen = false, inkMargin = 8, overlapIgnore = null, ignore = null, alignment = true } = {},
 ) {
   const report = await page.evaluate(collectLayoutIssues, {
     minTarget,
@@ -1552,6 +1652,7 @@ export async function layoutAudit(
     frozen,
     inkMargin,
     overlapIgnore,
+    ignore,
     outsideTotal: OUTSIDE_TOTAL,
   });
   /* Узкий прогон по своим категориям (формы, стресс) выравнивание не просит и за него не платит. */

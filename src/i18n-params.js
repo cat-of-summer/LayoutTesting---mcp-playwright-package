@@ -15,6 +15,15 @@
 import { LANG } from './i18n.js';
 
 const EN = {
+  'Узел: ссылка figma.com или запись ключ:id. Без него нужен url: снимается движение самой страницы': 'A node: a figma.com link or a key:id record. Without it url is required: the motion of the page itself is captured',
+  'Только без figma: сколько мс снимать после триггера. По умолчанию 1500': 'Without figma only: how many ms to capture after the trigger. Default 1500',
+  'Только без figma: ширина окна, px. По умолчанию 1440': 'Without figma only: window width, px. Default 1440',
+  'Блок с его потомками, чьи находки списать': 'The block, with its descendants, whose findings to waive',
+  'Почему это ложное срабатывание именно здесь': 'Why this is a false positive right here',
+  'Только эти правила axe, например color-contrast. Без поля — все': 'Only these axe rules, for example color-contrast. Without the field: all',
+  'Только эти категории. Без поля — все': 'Only these categories. Without the field: all',
+  'Списать известные ложные срабатывания: находки внутри селектора уходят из отчёта и счётчиков, а в ответе остаётся ignored с причиной и числом':
+    'Waive known false positives: findings inside the selector leave the report and the counters, and the answer keeps ignored with the reason and the count',
   'Конечное состояние, если у узла несколько переходов': 'The end state when the node has several transitions',
   'Кадров в секунду. По умолчанию 12': 'Frames per second. Default 12',
   'Сколько переходов цепочки снять подряд. По умолчанию 1': 'How many transitions of the chain to capture in a row. Default 1',
@@ -237,8 +246,8 @@ const EN = {
   'Касания: pointer: coarse, touch-события, tap': 'Touch: pointer: coarse, touch events, tap',
   'Устройство Playwright целиком: "iPhone 13" — размер, DPR, UA, касания':
     'A whole Playwright device: "iPhone 13" — size, DPR, UA, touch',
-  'Копию — в папку на хосте (EXPORTS_DIR): путь от неё или абсолютный внутри неё':
-    'A copy into the host folder (EXPORTS_DIR): a path relative to it or an absolute one inside it',
+  'Копию — в папку выгрузки стенда на хосте (EXPORTS_DIR), не в проект: путь от неё или абсолютный внутри неё; в проект файл переносят отдельной командой':
+    'A copy into the stand export folder on the host (EXPORTS_DIR), not into the project: a path relative to it or an absolute one inside it; the file is moved into the project by a separate command',
   'Не нужен при steps': 'Not needed with steps',
   'Не нужен для scroll, dialog, клавиш и действий по координатам':
     'Not required for scroll, dialog, keys and actions by coordinates',
@@ -363,7 +372,7 @@ const EN = {
   'both (по умолчанию) — и смысловое, и попиксельное; semantic — только смысловое; pixel — только попиксельное':
     'both (default) — semantic and pixel; semantic — semantic only; pixel — pixel only',
   'Допуск смещения в пикселях. По умолчанию 2': 'Offset tolerance in pixels. Default 2',
-  'Не закрывать по простою': 'Do not close when idle',
+  'Не закрывать по простою; забытая дольше LT_SESSION_KEEPALIVE_IDLE_MS (2 ч) закроется сама': 'Do not close when idle; one forgotten for longer than LT_SESSION_KEEPALIVE_IDLE_MS (2 h) closes itself',
   'Что должно остаться на месте: сдвиг — в anchors.moved': 'What must stay in place: shifts go to anchors.moved',
   'Ждать затихания якорей, мс (1500)': 'Wait for anchors to settle, ms (1500)',
   'Шаги browser_act, открывающие модалку или меню: проверить и там. each: селектор группы (пины, табы) — каждый элемент кликается (action) по очереди, до max (12). Пауза — wait с числом мс в value':

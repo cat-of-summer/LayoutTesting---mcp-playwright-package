@@ -36,8 +36,8 @@ export function register(server) {
     {
       title: t({ ru: 'Скриншот', en: "Screenshot" }),
       description: t({
-        ru: "Снимок страницы или элемента. По умолчанию снимается страница целиком, а в живой сессии (animations: \"allow\") - видимая область: прокрутка запустила бы сцены по скроллу. На длинной странице полный кадр - это тысячи точек, и для разбора обычно нужен selector или clip. Возвращает адрес артефакта (path — внутри контейнера, с хоста — download или saveTo). Картинку вкладывает только при inline: true; tiles: true — кусками в натуральную величину. Если часть ресурсов не загрузилась, в ответе будет warnings — снимок тогда неполный.",
-        en: "A screenshot of the page or of one element. By default the whole page is captured, and in a live session (animations: \"allow\") the visible area: scrolling would start scroll scenes. On a long page a full frame is thousands of pixels tall, so a selector or a clip is usually what you want. Returns the artifact address (path is inside the container; from the host use download or saveTo). The image is embedded only with inline: true; tiles: true embeds it in full-size pieces. If some resources failed to load the response carries warnings — the shot is incomplete then.",
+        ru: "Снимок страницы или элемента. По умолчанию снимается страница целиком, а в живой сессии (animations: \"allow\") - видимая область: прокрутка запустила бы сцены по скроллу. На длинной странице полный кадр - это тысячи точек, и для разбора обычно нужен selector или clip. Возвращает адрес артефакта (path — внутри контейнера, с хоста — download или saveTo; saveTo кладёт копию в папку выгрузки стенда, а не в проект — оттуда в проект переносят отдельной командой). Картинку вкладывает только при inline: true; tiles: true — кусками в натуральную величину. Если часть ресурсов не загрузилась, в ответе будет warnings — снимок тогда неполный.",
+        en: "A screenshot of the page or of one element. By default the whole page is captured, and in a live session (animations: \"allow\") the visible area: scrolling would start scroll scenes. On a long page a full frame is thousands of pixels tall, so a selector or a clip is usually what you want. Returns the artifact address (path is inside the container; from the host use download or saveTo; saveTo puts a copy into the stand export folder, not into the project, and it is moved there by a separate command). The image is embedded only with inline: true; tiles: true embeds it in full-size pieces. If some resources failed to load the response carries warnings — the shot is incomplete then.",
       }),
       inputSchema: {
         sessionId: z.string(),
@@ -68,7 +68,7 @@ export function register(server) {
           .boolean()
           .optional()
           .describe(d('Вложить кадр кусками в натуральную величину — мелкие дефекты видны без clip по частям')),
-        saveTo: z.string().optional().describe(d('Копию — в папку на хосте (EXPORTS_DIR): путь от неё или абсолютный внутри неё')),
+        saveTo: z.string().optional().describe(d('Копию — в папку выгрузки стенда на хосте (EXPORTS_DIR), не в проект: путь от неё или абсолютный внутри неё; в проект файл переносят отдельной командой')),
         runId: z.string().optional(),
       },
     },

@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { d } from '../i18n-params.js';
 import { getSession } from '../browser/pool.js';
 import { runAxe, runPa11y } from '../checks/a11y.js';
-import { json } from './shared.js';
+import { json, ignoreSchema } from './shared.js';
 import { t } from '../i18n.js';
 
 export function register(server) {
@@ -26,10 +26,11 @@ export function register(server) {
         tags: z.array(z.string()).optional().describe(d('Например wcag2aa, wcag21aa, best-practice')),
         include: z.array(z.string()).optional(),
         exclude: z.array(z.string()).optional(),
+        ignore: ignoreSchema('rules'),
       },
     },
-    async ({ sessionId, tags, include, exclude }) =>
-      json(await runAxe(getSession(sessionId).page, { tags, include, exclude })),
+    async ({ sessionId, tags, include, exclude, ignore }) =>
+      json(await runAxe(getSession(sessionId).page, { tags, include, exclude, ignore })),
   );
 
   server.registerTool(

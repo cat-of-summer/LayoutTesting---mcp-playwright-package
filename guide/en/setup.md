@@ -91,7 +91,8 @@ The live session does not scroll the page on navigation: "reach it and it plays"
 
 Both sessions open with `keepAlive: true`. Without it a session closes after 30 minutes idle (LT_SESSION_IDLE_MS), and
 code gets written between checks — the mobile session closed between two comparisons, and
-`keepAlive` was learned from the error text.
+`keepAlive` was learned from the error text. A forgotten `keepAlive` session with no calls for over two hours
+closes itself (LT_SESSION_KEEPALIVE_IDLE_MS), so the session cap does not fill with abandoned ones.
 
 > How this goes wrong. The live session was opened at the very end and checked in a few spots. In
 > the working session the hover of overlapping elements looked fine; in the live one the hovered

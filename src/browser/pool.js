@@ -40,7 +40,7 @@ const evicted = new Map();
 const EVICTED_KEEP = 50;
 
 const REASONS = {
-  idle: 'простой дольше LT_SESSION_IDLE_MS',
+  idle: 'простой дольше LT_SESSION_IDLE_MS (для keepAlive-сессии — LT_SESSION_KEEPALIVE_IDLE_MS)',
   maxAge: 'достигнут предельный возраст LT_SESSION_MAX_AGE_MS без обращений последние минуты (потолок для активной сессии — LT_SESSION_KEEPALIVE_MAX_MS)',
   lru: 'вытеснена под новую сессию, достигнут потолок LT_MAX_SESSIONS',
   crashed: 'страница упала',
@@ -315,19 +315,23 @@ export const EXPIRY_WARN_MS = 10 * 60 * 1000;
  *
  * Чистая функция от сессии, часов и границ — проверяется без браузера.
  *
- * - keepAlive: простой не закрывает, потолок — LT_SESSION_KEEPALIVE_MAX_MS от создания;
+ * - keepAlive: обычный простой не закрывает, но забытую (без обращений LT_SESSION_KEEPALIVE_IDLE_MS)
+ *   закрывает; потолок — LT_SESSION_KEEPALIVE_MAX_MS от создания;
  * - обычная: простой — LT_SESSION_IDLE_MS; предельный возраст LT_SESSION_MAX_AGE_MS
  *   закрывает только сессию, к которой не обращались в окне активности; активная живёт
  *   дальше, но не дольше того же потолка, что и keepAlive.
  */
 export function sessionLifetime(session, now = Date.now(), limits = CONFIG) {
-  const { sessionIdleMs: idleMs, sessionMaxAgeMs: maxAgeMs, sessionKeepAliveMaxMs: hardMs } = limits;
+  const { sessionIdleMs: idleMs, sessionMaxAgeMs: maxAgeMs, sessionKeepAliveMaxMs: hardMs, sessionKeepAliveIdleMs: keepIdleMs } = limits;
   const age = now - session.createdMs;
   const idle = now - session.lastUsedMs;
   const hardAt = hardMs ? session.createdMs + hardMs : Infinity;
   if (hardMs && age >= hardMs) return { close: 'maxAge', hardAt, deadlineAt: hardAt };
 
-  if (session.keepAlive) return { close: null, hardAt, deadlineAt: hardAt };
+  if (session.keepAlive) {
+    if (keepIdleMs && idle >= keepIdleMs) return { close: 'idle', hardAt, deadlineAt: now };
+    return { close: null, hardAt, deadlineAt: keepIdleMs ? Math.min(hardAt, session.lastUsedMs + keepIdleMs) : hardAt };
+  }
 
   if (idleMs && idle >= idleMs) return { close: 'idle', hardAt, deadlineAt: now };
   const window = activeWindow(limits);
@@ -385,7 +389,9 @@ async function makeRoom() {
       );
     }
     const mine = open.filter((s) => s.client === client);
-    const ids = (mine.length ? mine : open).map((s) => `${s.id} (${safeUrl(s) || 'about:blank'})`).join(', ');
+    const ids = (mine.length ? mine : open)
+      .map((s) => `${s.id} (${safeUrl(s) || 'about:blank'}, обращение ${Math.round((Date.now() - s.lastUsedMs) / 60000)} мин назад${s.keepAlive ? ', keepAlive' : ''})`)
+      .join(', ');
     throw new Error(
       `Стенд занят: открыто ${sessions.size} из ${CONFIG.maxSessions} (LT_MAX_SESSIONS), и ко всем обращались последние ` +
         `${Math.round(activeWindow() / 60000)} мин — рабочую сессию стенд не вытесняет. ` +

@@ -908,8 +908,43 @@ export async function screenOf(snapshot, node, fileKey, opts, snapshots = knownS
   return null;
 }
 
+/**
+ * Движение страницы само по себе, без макета: кадры после триггера и замер, когда картинка менялась.
+ *
+ * Раньше motion_frames без Figma не работал вовсе, и анимации по скроллу и hover проверяли
+ * скриншотами в разных состояниях. Числовых треков тут нет — их даёт макет; зато видно, начало
+ * и конец движения и контакт-лист.
+ */
+export async function runPageMotion({ url, selector, trigger = 'click', triggerSelector, fps = 12, durationMs = 1500, width }) {
+  const step = 1000 / fps;
+  const count = Math.min(60, Math.max(2, Math.round(durationMs / step)));
+  const times = Array.from({ length: count + 1 }, (_, index) => Math.round(index * step));
+  const target = triggerSelector || (trigger === 'scroll' ? selector : undefined);
+  const page = await capturePage({ url, selector, trigger, triggerSelector: target, fps, width, segments: [{ times, texts: [] }], texts: [] });
+  const [shot] = page.segments;
+  return {
+    reply: {
+      url,
+      trigger,
+      fps,
+      segments: [
+        {
+          times,
+          page: { frames: shot.frames, sheet: shot.sheet.uri, measured: shot.measured },
+          note: 'Движение страницы без макета: кадры и замер времени изменения картинки. Числовых треков нет — их даёт figma. Логику слайдера, аккордеона и состояний проверяет interaction_audit.',
+        },
+      ],
+    },
+    sheet: shot.sheet.path,
+  };
+}
+
 /** Анимация по кадрам — тело motion_frames. */
-export async function runMotionFrames({ figma, to, fps = 12, steps = 1, player = true, url, selector, trigger, triggerSelector, limit }) {
+export async function runMotionFrames({ figma, to, fps = 12, steps = 1, player = true, url, selector, trigger, triggerSelector, limit, durationMs, width }) {
+  if (!figma) {
+    if (!url) throw new Error('Нужен figma (переход прототипа) или url (движение самой страницы после триггера).');
+    return runPageMotion({ url, selector, trigger, triggerSelector, fps, durationMs, width });
+  }
   const opts = { client: getRestClient(), editor: editorChannel };
   const first = await ensureNode(figma, opts);
   const { fileKey } = first;
@@ -1860,12 +1895,14 @@ export function register(server) {
     {
       title: t({ ru: 'Анимация по кадрам', en: 'Animation frame by frame' }),
       description: t({
-        ru: 'Переход прототипа Figma по кадрам в заданном fps: настоящий плеер на управляемых часах, контакт-лист и числовые треки (слой, свойство, значение в каждом кадре). С url снимает страницу на тех же моментах и показывает расхождения движения.',
-        en: 'A Figma prototype transition frame by frame at a given fps: the real player on a controlled clock, a contact sheet and numeric tracks (layer, property, value per frame). With url it captures the page at the same moments and reports motion differences.',
+        ru: 'Движение по кадрам в заданном fps на управляемых часах. С figma — переход прототипа: настоящий плеер, контакт-лист и числовые треки (слой, свойство, значение в каждом кадре); с figma и url страница снимается на тех же моментах и показываются расхождения движения. Без figma, только с url, — движение самой страницы после триггера (click, hover, scroll): кадры блока selector, контакт-лист и замер, когда картинка менялась (firstChangeMs, lastChangeMs); числовых треков тут нет. Логику слайдера, аккордеона и состояний проверяет interaction_audit.',
+        en: 'Motion frame by frame at a given fps on a controlled clock. With figma — a prototype transition: the real player, a contact sheet and numeric tracks (layer, property, value per frame); with figma and url the page is captured at the same moments and motion differences are reported. Without figma, with url alone — the motion of the page itself after a trigger (click, hover, scroll): frames of the selector block, a contact sheet and a measurement of when the picture changed (firstChangeMs, lastChangeMs); there are no numeric tracks. The logic of a slider, an accordion and states is checked by interaction_audit.',
       }),
       inputSchema: {
-        figma: z.string().describe(d('Узел: ссылка figma.com или запись ключ:id')),
+        figma: z.string().optional().describe(d('Узел: ссылка figma.com или запись ключ:id. Без него нужен url: снимается движение самой страницы')),
         to: z.string().optional().describe(d('Конечное состояние, если у узла несколько переходов')),
+        durationMs: z.number().min(100).max(5000).optional().describe(d('Только без figma: сколько мс снимать после триггера. По умолчанию 1500')),
+        width: z.number().optional().describe(d('Только без figma: ширина окна, px. По умолчанию 1440')),
         fps: z.number().min(1).max(60).optional().describe(d('Кадров в секунду. По умолчанию 12')),
         steps: z.number().min(1).max(8).optional().describe(d('Сколько переходов цепочки снять подряд. По умолчанию 1')),
         player: z.boolean().optional().describe(d('false — только числовые треки, без плеера')),

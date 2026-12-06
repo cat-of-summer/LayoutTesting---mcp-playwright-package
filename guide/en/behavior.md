@@ -35,6 +35,7 @@ At TOPGUN the agents decided this on their own without asking, and nearly all "i
 motion_frames(figma: <instance>, fps: 12)            → contact sheet and tracks: layer, property, value per frame
 motion_frames(figma, steps: 4)                       → a storyboard chain in a row
 motion_frames(figma, url, selector, triggerSelector) → the same animation on the page, with the differences
+motion_frames(url, selector, trigger, triggerSelector) → no design: page frames after click, hover or scroll and a measurement of when the picture changed
 ```
 
 The player shows prototype screens, so pass an instance from a design page rather than a variant from the set. The player cannot capture a timeout transition: the tracks remain for it. Looking at the contact sheet once per animation is enough; after that the comparison runs on numbers.

@@ -8,7 +8,7 @@ const CHROME_ARGS = ['--no-sandbox', '--disable-setuid-sandbox'];
  * axe-core работает внутри уже открытой страницы, поэтому видит её в том же
  * состоянии, что и скриншот: после логина, раскрытых меню и прочего.
  */
-export async function runAxe(page, { tags = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'], include, exclude, maxNodes = 10 } = {}) {
+export async function runAxe(page, { tags = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'], include, exclude, ignore, maxNodes = 10 } = {}) {
   let builder = new AxeBuilder({ page });
   if (tags?.length) builder = builder.withTags(tags);
   if (include) for (const sel of [].concat(include)) builder = builder.include(sel);
@@ -16,7 +16,9 @@ export async function runAxe(page, { tags = ['wcag2a', 'wcag2aa', 'wcag21a', 'wc
 
   const results = await builder.analyze();
 
-  const violations = results.violations.map((v) => ({
+  const ignored = ignore?.length ? await applyIgnore(page, results.violations, ignore) : [];
+
+  const violations = results.violations.filter((v) => v.nodes.length).map((v) => ({
     id: v.id,
     impact: v.impact,
     help: v.help,
@@ -39,8 +41,49 @@ export async function runAxe(page, { tags = ['wcag2a', 'wcag2aa', 'wcag21a', 'wc
     bySeverity,
     passes: results.passes.length,
     incomplete: results.incomplete.length,
+    ...(ignored.length ? { ignored } : {}),
     violations,
   };
+}
+
+/**
+ * Списание известных ложных срабатываний: белый текст на градиентной кнопке и бейдже акции axe
+ * мерит по соседнему цвету и ругается на то, что глазу читается. Узел уходит из нарушения, если
+ * он сам или его предок подходит под селектор (и правило названо, когда названы rules).
+ * Нарушение без узлов пропадает целиком; число списанного и причина остаются в ответе.
+ */
+async function applyIgnore(page, violations, ignore) {
+  const report = ignore.map((rule) => ({ selector: rule.selector, reason: rule.reason, removed: {} }));
+  for (const violation of violations) {
+    const kept = [];
+    for (const node of violation.nodes) {
+      /* Узел в iframe или теневом корне адресуется цепочкой и не сверяется: он остаётся в отчёте. */
+      const target = node.target.length === 1 && typeof node.target[0] === 'string' ? node.target[0] : null;
+      const hits = target
+        ? await page.evaluate(
+            ({ target, selectors }) => {
+              const el = document.querySelector(target);
+              return selectors.map((sel) => {
+                try {
+                  return Boolean(el?.closest(sel));
+                } catch {
+                  return false;
+                }
+              });
+            },
+            { target, selectors: ignore.map((rule) => rule.selector) },
+          )
+        : [];
+      const index = ignore.findIndex((rule, i) => hits[i] && (!rule.rules?.length || rule.rules.includes(violation.id)));
+      if (index === -1) {
+        kept.push(node);
+        continue;
+      }
+      report[index].removed[violation.id] = (report[index].removed[violation.id] || 0) + 1;
+    }
+    violation.nodes = kept;
+  }
+  return report;
 }
 
 /**

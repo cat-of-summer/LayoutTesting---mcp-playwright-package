@@ -14,7 +14,7 @@ import { runInteractions, INTERACTION_ACTIONS } from '../checks/interaction.js';
 import { matchedRules } from '../checks/cssom.js';
 import { elementLayers } from '../checks/layers.js';
 import { diffTrees, highlightDiff, snapshotTree } from '../checks/layout-diff.js';
-import { json, statesSchema, stepSchema, text } from './shared.js';
+import { ignoreSchema, json, statesSchema, stepSchema, text } from './shared.js';
 import { inStates, inStatesAcrossWidths } from '../checks/states.js';
 import { interactionScope, layoutSignature, recordForms, recordInteraction, recordLayout } from '../checks/ready.js';
 import { auditForms } from '../checks/forms.js';
@@ -44,6 +44,7 @@ export function register(server) {
           .optional()
           .describe(d('Разбирать только эти блоки — шапка и подвал иначе набивают счётчики своими находками')),
         exclude: z.array(z.string()).optional().describe(d('Не разбирать эти блоки')),
+        ignore: ignoreSchema('categories'),
         widths: z.array(z.number()).optional().describe(d('Прогнать по этим ширинам окна сводкой; окно вернётся к исходному')),
         states: statesSchema,
         inkMargin: z.number().optional().describe(d('Отступ строк от картинки для clearance, px (8)')),
@@ -57,7 +58,7 @@ export function register(server) {
           .describe(d('Дойти до каждого контрола, дождаться конца анимаций и проверить, что сверху: перекрытые кнопки, блоки поверх шапки, кнопки ряда не на одной линии, текст не по центру')),
       },
     },
-    async ({ sessionId, minTarget, contrastRatio, maxItems, categories, include, exclude, widths, states, inkMargin, overlapIgnore, settled = false }) => {
+    async ({ sessionId, minTarget, contrastRatio, maxItems, categories, include, exclude, ignore, widths, states, inkMargin, overlapIgnore, settled = false }) => {
       const session = getSession(sessionId);
       const options = {
         minTarget,
@@ -68,6 +69,7 @@ export function register(server) {
         exclude,
         inkMargin,
         overlapIgnore,
+        ignore,
         frozen: Boolean(session.motionFrozen),
       };
       const check = () =>

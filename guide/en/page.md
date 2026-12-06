@@ -91,6 +91,10 @@ in such an attribute hides together with the correct ones. To see everything as 
 
 ## About contrast
 
+Known false positives — white text on a gradient button, a promo badge — are waived with the
+`ignore` parameter of `layout_audit` and `a11y_axe`: a selector and a reason are required, and
+the answer keeps `ignored` with the reason and the count. In `page_ready` `waivers` do the same.
+
 If low contrast comes from the design palette, **do not fix it silently** — raise it with the
 human. The agent has no right to change brand colors.
 

@@ -53,7 +53,7 @@ export function register(server) {
         keepAlive: z
           .boolean()
           .optional()
-          .describe(d('Не закрывать по простою')),
+          .describe(d('Не закрывать по простою; забытая дольше LT_SESSION_KEEPALIVE_IDLE_MS (2 ч) закроется сама')),
       },
     },
     async ({ url, keepAlive, ...profile }) => {
