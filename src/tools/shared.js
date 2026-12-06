@@ -51,13 +51,13 @@ export const ignoreSchema = (kind) =>
   z
     .array(
       z.object({
-        selector: z.string().min(1).describe(d('Блок с потомками')),
-        reason: z.string().min(10).describe(d('Почему это ложное срабатывание')),
-        [kind]: z.array(z.string()).optional().describe(kind === 'rules' ? d('Правила axe, например color-contrast') : d('Категории')),
+        selector: z.string().min(1),
+        reason: z.string().min(10),
+        [kind]: z.array(z.string()).optional(),
       }),
     )
     .optional()
-    .describe(d('Списать ложные срабатывания блока; в ответе останется ignored с причиной'));
+    .describe(d('Списать ложные срабатывания: selector блока и reason; в ответе останется ignored'));
 
 /** Расширения, которые нет смысла отдавать как utf8. */
 export const IMAGE_MIME = {
