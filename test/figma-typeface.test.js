@@ -198,6 +198,20 @@ test('вывод: двойной bold, синтетический bold, совп
   const fallback = typefaceVerdict({ design, page: { style, used: [{ family: 'DejaVu Sans', custom: false, glyphs: 6 }], font: { system: 'DejaVu Sans' } }, metrics: heavy });
   assert.match(fallback.causes[0], /Другой файл: в CSS Manrope.*DejaVu Sans \(системный\)/);
 
+  // Живой случай topgun.ru: CDP называет файл полным именем "Bebas Neue Bold", правило @font-face
+  // семейства Bebas Neue указывает на этот же файл - веб-шрифт загружен, "другого файла" нет.
+  const bebas = typefaceVerdict({
+    design: { font: { family: 'Bebas Neue Ru', style: 'Regular' }, weight: 400, size: 24, letterSpacing: 0 },
+    page: {
+      style: { ...style, fontFamily: '"Bebas Neue", sans-serif' },
+      used: [{ family: 'Bebas Neue Bold', postScriptName: 'BebasNeueBold', custom: true, glyphs: 10 }],
+      font: { cssFamily: 'Bebas Neue', face: { weight: '700', locals: ['Bebas Neue Bold', 'BebasNeueBold'] }, file: { postScriptName: 'BebasNeueBold', subfamily: 'Bold', weightClass: 700 }, faceWeight: weightRange('700') },
+    },
+    metrics: heavy,
+  });
+  assert.doesNotMatch(bebas.causes.join(' '), /Другой файл|Другое семейство/);
+  assert.match(bebas.causes.join(' '), /font-weight: в макете 400/);
+
   const variable = typefaceVerdict({
     design: { ...design, font: { family: 'Inter', style: 'Medium', variation: { wght: 550 } }, weight: 500 },
     page: { style: { ...style, fontFamily: 'Inter', fontWeight: '500' }, used: [{ family: 'Inter', custom: true, glyphs: 3 }], font: { file: { subfamily: 'Regular', axes: { wght: { min: 100, default: 400, max: 900 } } }, faceWeight: weightRange('100 900') } },

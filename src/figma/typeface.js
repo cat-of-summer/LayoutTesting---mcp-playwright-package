@@ -802,7 +802,15 @@ export function typefaceVerdict({ design, page, metrics }) {
   const custom = used.find((font) => font.custom);
   const designKey = familyKey(design.font?.family);
   const usedKey = familyKey(custom?.family || used[0]?.family);
-  if (designKey && usedKey && designKey !== usedKey) {
+  /*
+   * CDP называет шрифт полным именем файла ("Bebas Neue Bold"), в нём есть начертание. Если глифы
+   * нарисованы тем самым файлом, на который указывает найденное правило @font-face, у файла есть
+   * ещё два имени: семейство из правила и семейство из таблиц файла. Совпало любое - семейство то же.
+   */
+  const fromFace = custom && page.font?.cssFamily
+    && (page.font.file?.postScriptName === custom.postScriptName || (page.font.face?.locals || []).includes(custom.family));
+  const usedKeys = [usedKey, ...(fromFace ? [familyKey(page.font.cssFamily), familyKey(page.font.file?.family)] : [])].filter(Boolean);
+  if (designKey && usedKey && !usedKeys.includes(designKey)) {
     const declared = familyKey(firstFamily(style.fontFamily));
     causes.push(
       declared === designKey
