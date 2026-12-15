@@ -6,6 +6,10 @@ image: ghcr.io/cat-of-summer/layouttesting---mcp-playwright-package:latest
 
 variants: [cpu]
 
+# Видеокарта для WebGL редактора Figma: GPU=wsl в .env пробрасывает /dev/dxg и /usr/lib/wsl
+# (Docker Desktop на WSL2), по умолчанию off. Нужен DockerBundle 0.7.0 и Docker Compose 2.24+.
+gpu: [wsl]
+
 base:
   cpu: mcr.microsoft.com/playwright:v1.62.1-noble
 
