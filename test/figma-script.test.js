@@ -82,6 +82,10 @@ const FAKE = () => {
     currentPage: frame,
     getNodeByIdAsync: async (id) => nodes[id] ?? null,
     getStyleByIdAsync: async () => null,
+    getLocalPaintStylesAsync: async () => [Object.freeze({ id: 'S:1,', key: 'k1', name: 'Default BB', paints: Object.freeze([{ type: 'GRADIENT_LINEAR', visible: true, opacity: 1, gradientTransform: [[0, 1, 0], [-1, 0, 1]], gradientStops: [{ color: { r: 0, g: 0, b: 0, a: 1 }, position: 0 }, { color: { r: 1, g: 1, b: 1, a: 1 }, position: 1 }] }]) })],
+    getLocalTextStylesAsync: async () => [],
+    getLocalEffectStylesAsync: async () => [],
+    getLocalGridStylesAsync: async () => [],
     on: (event, h) => handlers.push(h),
     off: () => handlers.splice(0),
     triggerUndo: () => { window.__undone += 1; },
@@ -168,4 +172,15 @@ test('страховка: изменение мимо прокси откаты�
 test('узла нет - понятная ошибка', options, async () => {
   const res = await run('return 1', { nodeId: '5:5' });
   assert.match(res.error, /Узла 5:5 в файле нет/);
+});
+
+test('styles: градиентный стиль со стопами, углом, id и key', options, async () => {
+  const res = await run(BUILTIN.styles.code, { nodeId: null });
+  assert.equal(res.error, undefined, res.error);
+  const [style] = res.result.paint;
+  assert.equal(style.id, 'S:1,');
+  assert.equal(style.key, 'k1');
+  assert.deepEqual(style.paints[0].stops, [{ color: '#000000', pos: 0 }, { color: '#ffffff', pos: 1 }]);
+  /* Матрица [[0,1,0],[-1,0,1]] - поворот на 90deg: градиент идёт сверху вниз, в CSS это 180deg. */
+  assert.equal(style.paints[0].angle, 180);
 });

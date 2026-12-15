@@ -346,7 +346,8 @@ export function collectTokens(frames, { project = null, minUses = 2 } = {}) {
     colors: colorTokens,
     ...(palette.length ? { stateColors: palette.slice(0, 8) } : {}),
     ...(roles ? { roles } : {}),
-    gradients: [...gradients.values()].filter((entry) => entry.uses >= minUses).map((entry) => ({ name: `--gradient-${bemName(entry.figma || '') || entry.uses}`, value: entry.key, uses: entry.uses, refs: entry.refs })),
+    /* Именованный стиль Figma - токен и при одном использовании, как у цветов и типографики. */
+    gradients: [...gradients.values()].filter((entry) => entry.uses >= minUses || entry.figma).map((entry) => ({ name: `--gradient-${bemName(entry.figma || '') || entry.uses}`, value: entry.key, uses: entry.uses, refs: entry.refs })),
     typography: typographyTokens,
     spacing: { step: gridStep(spacingValues), values: scale(spacing, 'space') },
     radii: scale(radii, 'radius'),

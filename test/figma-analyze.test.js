@@ -444,3 +444,18 @@ test('сводка для figma_inspect: сколько на узле и под 
   assert.equal(digest.how, 'figma_comments');
   assert.deepEqual(commentsDigest([], allFrames, '1:20'), { self: 0, descendants: 0 });
 });
+
+test('токены: градиент с именованным стилем Figma - токен и при одном использовании', () => {
+  const gradient = { kind: 'linear', handles: [{ x: 0, y: 0.5 }, { x: 1, y: 0.5 }], stops: [{ color: { r: 12, g: 12, b: 12, a: 1 }, pos: 0 }, { color: { r: 67, g: 67, b: 67, a: 1 }, pos: 1 }] };
+  const frame = snapshotOf(
+    [
+      { id: '7:1', type: 'FRAME', name: 'Кадр', box: box(0, 0, 400, 200), children: ['7:2', '7:3'] },
+      { id: '7:2', type: 'FRAME', name: 'Black button', box: box(0, 0, 350, 80), fills: [gradient], styles: { fill: 'Default BB' } },
+      { id: '7:3', type: 'FRAME', name: 'Без стиля', box: box(0, 100, 350, 80), fills: [{ ...gradient, stops: [...gradient.stops].reverse() }] },
+    ],
+    '7:1',
+  );
+  const { gradients } = collectTokens([{ snapshot: frame, rootId: '7:1', ref: 'KEY:7:1' }]);
+  assert.deepEqual(gradients.map((entry) => entry.name), ['--gradient-default-bb'], 'безымянный одиночный градиент ниже порога minUses, именованный - нет');
+  assert.match(gradients[0].value, /^linear-gradient\(90deg/);
+});

@@ -153,6 +153,20 @@ async function __bound(bv) {
   }
   return Object.keys(out).length ? out : undefined;
 }
+/*
+ * Угол CSS linear-gradient из gradientTransform: матрица переводит координаты узла в пространство
+ * градиента, где он идёт от (0, 0.5) к (1, 0.5). Обратная матрица даёт эти точки в долях узла;
+ * угол - в долях, без поправки на пропорции узла (у стиля узла нет). 0deg - вверх, по часовой.
+ */
+function __angle(m) {
+  const [[a, b, c], [d, e, f]] = m;
+  const det = a * e - b * d;
+  if (!det) return null;
+  const at = (x, y) => [(e * (x - c) - b * (y - f)) / det, (a * (y - f) - d * (x - c)) / det];
+  const [x0, y0] = at(0, 0.5);
+  const [x1, y1] = at(1, 0.5);
+  return __r(((Math.atan2(x1 - x0, -(y1 - y0)) * 180) / Math.PI + 360) % 360, 1);
+}
 async function __paints(list) {
   if (!Array.isArray(list)) return list === undefined ? undefined : __mixed(list);
   const out = [];
@@ -161,6 +175,7 @@ async function __paints(list) {
     const o = { type: p.type };
     if (p.type === 'SOLID') o.color = __hex(p.color, p.opacity ?? 1);
     else if (p.type && p.type.startsWith('GRADIENT')) o.stops = p.gradientStops.map((s) => ({ color: __hex(s.color, p.opacity ?? 1), pos: __r(s.position, 3) }));
+    if (p.type === 'GRADIENT_LINEAR' && p.gradientTransform) o.angle = __angle(p.gradientTransform);
     else if (p.type === 'IMAGE') Object.assign(o, { imageHash: p.imageHash, scaleMode: p.scaleMode });
     if (p.blendMode && p.blendMode !== 'NORMAL') o.blend = p.blendMode;
     const vars = await __bound(p.boundVariables);
@@ -334,7 +349,7 @@ async function __rest(input, { depth = null } = {}) {
 }
 
 /* Помощники отдают простые данные, узлы принимают и через прокси, и как есть. */
-const helpers = { props: __props, tree: __tree, texts: __texts, css: __css, rest: __rest, hex: __hex };
+const helpers = { props: __props, tree: __tree, texts: __texts, css: __css, rest: __rest, hex: __hex, paints: __paints };
 `;
 
 /** Выражение для page.evaluate: среда, страховка от записи, код пользователя, JSON на выход. */
@@ -441,16 +456,16 @@ for (const c of collections) {
 return out;`,
   },
   styles: {
-    description: 'Локальные стили файла со значениями: цвета, тексты, эффекты, сетки',
+    description: 'Локальные стили файла со значениями, id и key: цвета и градиенты (стопы, угол), тексты, эффекты, сетки',
     code: `const paint = await figma.getLocalPaintStylesAsync();
 const text = await figma.getLocalTextStylesAsync();
 const effect = await figma.getLocalEffectStylesAsync();
 const grid = await figma.getLocalGridStylesAsync();
 return {
-  paint: paint.map((s) => ({ name: s.name, paints: s.paints.filter((p) => p.visible !== false).map((p) => (p.type === 'SOLID' ? helpers.hex(p.color, p.opacity ?? 1) : p.type)) })),
-  text: text.map((s) => ({ name: s.name, family: s.fontName.family, style: s.fontName.style, size: s.fontSize, lineHeight: s.lineHeight.unit === 'AUTO' ? 'auto' : s.lineHeight.value + (s.lineHeight.unit === 'PIXELS' ? 'px' : '%'), letterSpacing: s.letterSpacing.value + (s.letterSpacing.unit === 'PIXELS' ? 'px' : '%'), case: s.textCase, decoration: s.textDecoration })),
-  effect: effect.map((s) => ({ name: s.name, effects: s.effects.map((e) => ({ type: e.type, x: e.offset && e.offset.x, y: e.offset && e.offset.y, blur: e.radius, spread: e.spread, color: e.color && helpers.hex(e.color) })) })),
-  grid: grid.map((s) => ({ name: s.name, grids: s.layoutGrids })),
+  paint: await Promise.all(paint.map(async (s) => ({ name: s.name, id: s.id, key: s.key, paints: await helpers.paints(s.paints), css: s.paints.length === 1 && s.paints[0].type === 'SOLID' ? helpers.hex(s.paints[0].color, s.paints[0].opacity ?? 1) : undefined }))),
+  text: text.map((s) => ({ name: s.name, id: s.id, key: s.key, family: s.fontName.family, style: s.fontName.style, size: s.fontSize, lineHeight: s.lineHeight.unit === 'AUTO' ? 'auto' : s.lineHeight.value + (s.lineHeight.unit === 'PIXELS' ? 'px' : '%'), letterSpacing: s.letterSpacing.value + (s.letterSpacing.unit === 'PIXELS' ? 'px' : '%'), case: s.textCase, decoration: s.textDecoration })),
+  effect: effect.map((s) => ({ name: s.name, id: s.id, key: s.key, effects: s.effects.map((e) => ({ type: e.type, x: e.offset && e.offset.x, y: e.offset && e.offset.y, blur: e.radius, spread: e.spread, color: e.color && helpers.hex(e.color) })) })),
+  grid: grid.map((s) => ({ name: s.name, id: s.id, key: s.key, grids: s.layoutGrids })),
 };`,
   },
   components: {
