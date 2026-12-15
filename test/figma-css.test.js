@@ -83,6 +83,14 @@ test('auto-layout превращается во flex с gap и padding', () => {
   assert.equal(decl(css, 'background'), '#ffffff');
 });
 
+test('SPACE_EVENLY и SPACE_AROUND (Plugin API update 137): justify-content без gap', () => {
+  for (const [main, value] of [['SPACE_EVENLY', 'space-evenly'], ['SPACE_AROUND', 'space-around'], ['SPACE_BETWEEN', 'space-between']]) {
+    const css = nodeCss({ type: 'FRAME', box: { x: 0, y: 0, w: 600, h: 48 }, layout: { mode: 'row', gap: 12, main, cross: 'CENTER' } });
+    assert.equal(decl(css, 'justify-content'), value, main);
+    assert.equal(decl(css, 'gap'), undefined, `${main}: зазор вычисляет Figma, itemSpacing в gap не переносится`);
+  }
+});
+
 test('FILL и HUG переводятся в намерение, а не в числа', () => {
   const parent = { type: 'FRAME', box: { x: 0, y: 0, w: 500, h: 50 }, layout: { mode: 'row', gap: 0 } };
   const fill = nodeCss(

@@ -75,38 +75,49 @@ function __ro(value, api) {
   if (value === null || typeof value !== 'object') return value;
   if (__targets.has(value)) return value;
   if (typeof value.then === 'function') return Promise.resolve(value).then((v) => __ro(v, api));
-  /* Замороженное (children, fills) оборачивается копией: инвариант Proxy заставил бы отдавать
-     элементы замороженного массива как есть - то есть сырые узлы, мимо защиты от записи. */
-  if (Object.isFrozen(value)) value = Array.isArray(value) ? [...value] : { ...value };
-  if (api) __api.add(value);
-  const proxy = new Proxy(value, {
+  /*
+   * Цель прокси - не сам объект. Figma замораживает figma, узлы и массивы, а у замороженной цели
+   * инвариант Proxy требует отдавать её собственные свойства как есть: методы figma
+   * (createRectangle, variables.setValueForMode) и элементы children прошли бы мимо запрета.
+   * Поэтому объект прячется за пустой оболочкой и читается напрямую, а массив - копия:
+   * Array.isArray должен видеть массив, а элементы - оборачиваться.
+   */
+  const real = Array.isArray(value) ? [...value] : value;
+  const shell = Array.isArray(value) ? real : {};
+  if (api) __api.add(real);
+  const fromApi = () => __api.has(real);
+  const proxy = new Proxy(shell, {
     get(t, key) {
-      const v = Reflect.get(t, key, t);
-      const fromApi = __api.has(t);
-      /* Инвариант Proxy на случай незамороженного объекта с неизменяемым свойством. */
-      const own = Object.getOwnPropertyDescriptor(t, key);
-      if (own && own.configurable === false && own.writable === false) return v;
+      const v = Reflect.get(real, key, real);
       if (typeof v === 'function') {
-        const isArray = Array.isArray(t);
-        if (fromApi && !isArray && typeof key === 'string' && !__READ.test(key)) return () => __deny(key + '()');
+        const isArray = Array.isArray(real);
+        if (fromApi() && !isArray && typeof key === 'string' && !__READ.test(key)) return () => __deny(key + '()');
         /* Чей результат: метод объекта Figma или "элементный" метод его массива - Figma; map, reduce
            и прочее, что собирает скрипт, - данные агента. */
-        const resultApi = fromApi && (!isArray || typeof key === 'symbol' || __ELEMENTS.has(key));
+        const resultApi = fromApi() && (!isArray || typeof key === 'symbol' || __ELEMENTS.has(key));
+        /* Результат колбэка не разворачивается: map(k => k) иначе вынес бы сырые узлы в свой массив. */
         return (...args) => {
-          /* Результат колбэка не разворачивается: map(k => k) иначе вынес бы сырые узлы в свой массив. */
-          const raw = args.map((a) => (typeof a === 'function' ? (...xs) => a(...xs.map((x) => __ro(x, fromApi))) : __unwrap(a)));
-          return __ro(v.apply(t, raw), resultApi);
+          const raw = args.map((a) => (typeof a === 'function' ? (...xs) => a(...xs.map((x) => __ro(x, fromApi()))) : __unwrap(a)));
+          return __ro(v.apply(real, raw), resultApi);
         };
       }
-      return __ro(v, fromApi);
+      return __ro(v, fromApi());
     },
+    has(t, key) { return Reflect.has(real, key); },
+    ownKeys() { return Reflect.ownKeys(real); },
+    getOwnPropertyDescriptor(t, key) {
+      if (shell === real) return Reflect.getOwnPropertyDescriptor(real, key);
+      const d = Reflect.getOwnPropertyDescriptor(real, key);
+      return d ? { ...d, configurable: true } : undefined;
+    },
+    getPrototypeOf() { return Reflect.getPrototypeOf(real); },
     /* Запись в объект Figma меняет файл; копии и данные скрипта править можно. */
-    set(t, key, v) { return __api.has(t) ? __deny('запись ' + String(key)) : Reflect.set(t, key, __unwrap(v)); },
-    defineProperty(t, key, d) { return __api.has(t) ? __deny('запись ' + String(key)) : Reflect.defineProperty(t, key, d); },
-    deleteProperty(t, key) { return __api.has(t) ? __deny('удаление ' + String(key)) : Reflect.deleteProperty(t, key); },
+    set(t, key, v) { return fromApi() ? __deny('запись ' + String(key)) : Reflect.set(real, key, __unwrap(v)); },
+    defineProperty(t, key, d) { return fromApi() ? __deny('запись ' + String(key)) : Reflect.defineProperty(real, key, d); },
+    deleteProperty(t, key) { return fromApi() ? __deny('удаление ' + String(key)) : Reflect.deleteProperty(real, key); },
     setPrototypeOf() { return __deny('смена прототипа'); },
   });
-  __targets.set(proxy, value);
+  __targets.set(proxy, real);
   return proxy;
 }
 

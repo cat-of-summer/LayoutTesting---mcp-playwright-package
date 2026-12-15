@@ -145,7 +145,7 @@ function radiusValue(radius) {
   return px(radius);
 }
 
-const JUSTIFY = { CENTER: 'center', MAX: 'flex-end', SPACE_BETWEEN: 'space-between' };
+const JUSTIFY = { CENTER: 'center', MAX: 'flex-end', SPACE_BETWEEN: 'space-between', SPACE_EVENLY: 'space-evenly', SPACE_AROUND: 'space-around' };
 const ALIGN = { MIN: 'flex-start', CENTER: 'center', MAX: 'flex-end', BASELINE: 'baseline' };
 const TEXT_ALIGN = { CENTER: 'center', RIGHT: 'right', JUSTIFIED: 'justify' };
 const TEXT_CASE = { UPPER: 'uppercase', LOWER: 'lowercase', TITLE: 'capitalize' };
@@ -407,9 +407,9 @@ export function nodeCss(node, { parent = null, children = [] } = {}) {
       if (layout.wrap) add('flex-wrap', 'wrap');
       add('justify-content', JUSTIFY[layout.main]);
       add('align-items', ALIGN[layout.cross]);
-      /* При SPACE_BETWEEN Figma игнорирует itemSpacing: зазор вычисляется. Перенести его в gap
+      /* При SPACE_BETWEEN (и SPACE_EVENLY, SPACE_AROUND) Figma игнорирует itemSpacing: зазор вычисляется. Перенести его в gap
          значит задать минимум, которого в макете нет. */
-      if (layout.main !== 'SPACE_BETWEEN') {
+      if (!layout.main?.startsWith('SPACE_')) {
         if (layout.wrap && layout.crossGap != null) {
           const [row, column] = layout.mode === 'row' ? [layout.crossGap, layout.gap] : [layout.gap, layout.crossGap];
           gap(add, row, column);

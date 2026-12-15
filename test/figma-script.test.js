@@ -73,9 +73,11 @@ const FAKE = () => {
   const title = new Node('1:2', 'Заголовок', 'TEXT');
   const button = new Node('1:3', 'Кнопка', 'RECTANGLE');
   const frame = new Node('1:1', 'Карточка', 'FRAME', [title, button]);
+  /* Как в редакторе: узлы и сам figma заморожены, свойства - геттеры на прототипе. */
+  for (const n of [title, button, frame]) Object.freeze(n);
   const nodes = { '1:1': frame, '1:2': title, '1:3': button };
   window.__undone = 0;
-  window.figma = {
+  window.figma = Object.freeze({
     mixed,
     currentPage: frame,
     getNodeByIdAsync: async (id) => nodes[id] ?? null,
@@ -85,7 +87,7 @@ const FAKE = () => {
     triggerUndo: () => { window.__undone += 1; },
     variables: { getVariableByIdAsync: async () => null, getLocalVariableCollectionsAsync: async () => [], setValueForMode: () => fire() },
     createRectangle: () => { fire(); return new Node('9:9', 'new', 'RECTANGLE'); },
-  };
+  });
 };
 
 let browser = null;
@@ -117,9 +119,9 @@ test('статический запрет: выход из песочницы н
 });
 
 test('чтение: свойства, дети, колбэки, замороженные массивы, помощники', options, async () => {
-  const res = await run('return { name: node.name, kids: node.children.map((k) => k.name), found: node.findAll((n) => n.type === "TEXT").map((n) => n.id), color: node.fills[0].color.g, css: await node.getCSSAsync() };');
+  const res = await run('return { name: node.name, kids: node.children.map((k) => k.name), found: node.findAll((n) => n.type === "TEXT").map((n) => n.id), color: node.fills[0].color.g, css: await node.getCSSAsync(), page: figma.currentPage.name };');
   assert.equal(res.error, undefined);
-  assert.deepEqual(res.result, { name: 'Карточка', kids: ['Заголовок', 'Кнопка'], found: ['1:2'], color: 0.5, css: { width: '375px' } });
+  assert.deepEqual(res.result, { name: 'Карточка', kids: ['Заголовок', 'Кнопка'], found: ['1:2'], color: 0.5, css: { width: '375px' }, page: 'Карточка' });
 
   const props = await run(BUILTIN.props.code);
   assert.equal(props.result.layout.mode, 'VERTICAL');
@@ -156,7 +158,7 @@ test('запись: свойства, методы и API Figma заблокир
 test('страховка: изменение мимо прокси откатывается, результат не отдаётся', options, async () => {
   /* Обход прокси без запрещённых слов: helpers получает узлы как есть, а здесь - через замыкание
      Array.prototype нельзя, поэтому имитируем изменение событием документа напрямую. */
-  const expression = buildExpression({ code: 'return 1;', nodeId: '1:1' }).replace('const __user = async', 'figma.currentPage._name = "x"; figma.currentPage.name = "Карточка";\n  const __user = async');
+  const expression = buildExpression({ code: 'return 1;', nodeId: '1:1' }).replace('const __user = async', 'figma.currentPage.remove();\n  const __user = async');
   const res = JSON.parse(await page.evaluate(expression));
   assert.ok(res.changed >= 1);
   assert.match(res.error, /изменил документ/);

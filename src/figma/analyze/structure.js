@@ -148,7 +148,7 @@ export function containerRole(snapshot, node, level) {
 
 function layoutText(layout) {
   const bits = [layout.mode];
-  if (layout.gap && layout.main !== 'SPACE_BETWEEN') bits.push(`gap${layout.gap}`);
+  if (layout.gap && !layout.main?.startsWith('SPACE_')) bits.push(`gap${layout.gap}`);
   if (layout.padding?.some(Boolean)) bits.push(`pad${layout.padding.join('/')}`);
   if (layout.main && layout.main !== 'MIN') bits.push(`main:${layout.main.toLowerCase()}`);
   if (layout.cross && layout.cross !== 'MIN') bits.push(`cross:${layout.cross.toLowerCase()}`);

@@ -41,8 +41,8 @@ function sourceOf(parent, gapBoxes, prev, next, axis) {
   const parts = [];
   if (layout && AXIS[layout.mode] === axis && Math.abs((layout.gap ?? 0) - gapBoxes) <= 1) {
     parts.push(`gap ${round(layout.gap)} у «${clip(parent.name || parent.id, 30)}»`);
-  } else if (layout && AXIS[layout.mode] === axis && layout.main === 'SPACE_BETWEEN') {
-    parts.push(`space-between у «${clip(parent.name || parent.id, 30)}»`);
+  } else if (layout && AXIS[layout.mode] === axis && layout.main?.startsWith('SPACE_')) {
+    parts.push(`${layout.main.toLowerCase().replace('_', '-')} у «${clip(parent.name || parent.id, 30)}»`);
   } else if (layout && AXIS[layout.mode] === axis) {
     parts.push(`gap ${round(layout.gap ?? 0)} у «${clip(parent.name || parent.id, 30)}», но между рамками ${round(gapBoxes)}`);
   } else {
