@@ -1,6 +1,6 @@
 import { chromium, firefox, webkit } from 'playwright';
 import { randomUUID } from 'node:crypto';
-import { CONFIG } from '../config.js';
+import { CONFIG, FIGMA } from '../config.js';
 import { contextOptions, hostResolverRules, normalizeProfile, profileKey } from './profile.js';
 import { applyProfileToPage, applyThrottle, stabilize } from './stabilize.js';
 import { reapplyInjections } from './inject.js';
@@ -20,6 +20,7 @@ import { assetFreshness, bustRoute, ownAssets } from './assets-check.js';
 import { scriptTampering } from '../checks/settled.js';
 import { t } from '../i18n.js';
 import { currentClient } from './client.js';
+import { launchWithGpu } from './gpu.js';
 
 const ENGINES = { chromium, firefox, webkit };
 
@@ -57,12 +58,15 @@ const REASONS = {
  * правил нужен свой процесс браузера. Вынесено отдельно, потому что тот же ключ хранит у себя
  * сессия: по нему её находят, когда браузер умирает.
  */
-export function browserCacheKey(name = 'chromium', hostMap = null) {
+export function browserCacheKey(name = 'chromium', hostMap = null, { gpu = false } = {}) {
   const resolverRules = hostResolverRules(hostMap);
-  return resolverRules ? `${name}|${resolverRules}` : name;
+  /* Видеокарта - тоже аргумент запуска, и смешивать её с обычным процессом нельзя: обычные
+     сессии сверяются с эталонами, снятыми на SwiftShader. */
+  const parts = [name, gpu ? 'gpu' : null, resolverRules].filter(Boolean);
+  return parts.join('|');
 }
 
-export async function getBrowser(name = 'chromium', hostMap = null) {
+export async function getBrowser(name = 'chromium', hostMap = null, { gpu = false } = {}) {
   const engine = ENGINES[name];
   if (!engine) throw new Error(`Неизвестный браузер: ${name}. Доступны: ${Object.keys(ENGINES).join(', ')}`);
 
@@ -70,8 +74,11 @@ export async function getBrowser(name = 'chromium', hostMap = null) {
   if (resolverRules && name !== 'chromium') {
     throw new Error('hostMap работает только в chromium: это аргумент запуска браузера, у firefox и webkit его нет.');
   }
+  if (gpu && name !== 'chromium') {
+    throw new Error('gpu работает только в chromium: это флаги запуска браузера, у firefox и webkit их нет.');
+  }
 
-  const key = browserCacheKey(name, hostMap);
+  const key = browserCacheKey(name, hostMap, { gpu });
   const existing = browsers.get(key);
   if (existing && existing.isConnected()) return existing;
 
@@ -86,7 +93,9 @@ export async function getBrowser(name = 'chromium', hostMap = null) {
         ...(resolverRules ? [resolverRules] : []),
       ]
     : [];
-  const browser = await engine.launch({ args });
+  /* С gpu запуск проверяет рендерер и сам откатывается на обычный, если видеокарты нет:
+     сессия при этом открывается, а причина видна в stand_info. */
+  const browser = gpu ? await launchWithGpu(engine, args) : await engine.launch({ args });
   browsers.set(key, browser);
   /*
    * Браузер умирает и сам: падает, попадает под OOM, закрывается снаружи. Кэш это переживал —
@@ -321,8 +330,24 @@ export const EXPIRY_WARN_MS = 10 * 60 * 1000;
  *   закрывает только сессию, к которой не обращались в окне активности; активная живёт
  *   дальше, но не дольше того же потолка, что и keepAlive.
  */
+/**
+ * Вкладка с редактором Figma: рендерер держит сотни мегабайт, а холст без GPU рисуется
+ * программно. 2026-12-15 вкладка Figma, открытая агентом через browser_open, полчаса держала
+ * память стенда в простое. Снимать макет - дело figma_*, такой сессии хватает короткого простоя.
+ */
+export function heavySession(session) {
+  try {
+    const url = session.page?.url?.() ?? session.url ?? '';
+    return /(^|\.)figma\.com$/.test(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function sessionLifetime(session, now = Date.now(), limits = CONFIG) {
-  const { sessionIdleMs: idleMs, sessionMaxAgeMs: maxAgeMs, sessionKeepAliveMaxMs: hardMs, sessionKeepAliveIdleMs: keepIdleMs } = limits;
+  const { sessionMaxAgeMs: maxAgeMs, sessionKeepAliveMaxMs: hardMs, sessionKeepAliveIdleMs: keepIdleMs } = limits;
+  const heavyIdleMs = limits.heavyIdleMs ?? FIGMA.editorIdleMs;
+  const idleMs = heavyIdleMs && heavySession(session) ? Math.min(limits.sessionIdleMs || Infinity, heavyIdleMs) : limits.sessionIdleMs;
   const age = now - session.createdMs;
   const idle = now - session.lastUsedMs;
   const hardAt = hardMs ? session.createdMs + hardMs : Infinity;
@@ -445,8 +470,9 @@ function startSweeper() {
 export async function createSession(profileInput = {}, { owned = null, keepAlive = false } = {}) {
   const displaced = await makeRoom();
   const profile = normalizeProfile(profileInput);
-  const browserKey = browserCacheKey(profile.browser, profile.hostMap);
-  const browser = await getBrowser(profile.browser, profile.hostMap);
+  const launch = { gpu: Boolean(profile.gpu) };
+  const browserKey = browserCacheKey(profile.browser, profile.hostMap, launch);
+  const browser = await getBrowser(profile.browser, profile.hostMap, launch);
   const context = await newContext(browser, profile);
   context.setDefaultTimeout(CONFIG.defaultTimeout);
   const page = await context.newPage();

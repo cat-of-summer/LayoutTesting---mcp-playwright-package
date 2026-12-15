@@ -83,6 +83,15 @@ export const FIGMA = {
    */
   editorJobMs: Number(process.env.FIGMA_EDITOR_JOB_MS || 120 * 1000),
   editorQueueMax: Number(process.env.FIGMA_EDITOR_QUEUE_MAX || 3),
+  /*
+   * Сколько один вызов ждёт, пока файл откроется в редакторе. Тяжёлый файл в браузере без GPU
+   * (WebGL программный) грузится дольше минуты: 2026-12-15 файл на 380 кадров отдал window.figma
+   * позже 60 с, и стенд, бросив ожидание, при каждом повторе начинал загрузку заново. Теперь
+   * вкладка после срока не закрывается: следующий вызов продолжает ждать её, а не грузит с нуля.
+   */
+  editorOpenMs: Number(process.env.FIGMA_EDITOR_OPEN_MS || 180 * 1000),
+  /** Потолок вызова канала ui: дальше отдаётся то, что успели снять, а не тишина до таймаута клиента. */
+  uiMaxMs: Number(process.env.FIGMA_UI_MAX_MS || 150 * 1000),
   /** Имя сохранённого состояния browser_storage, если вход уже сделан руками. */
   storageState: process.env.FIGMA_STORAGE_STATE || '',
   autoIssueToken: process.env.FIGMA_TOKEN_AUTOISSUE !== '0',

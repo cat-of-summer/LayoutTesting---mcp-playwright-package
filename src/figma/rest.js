@@ -260,7 +260,14 @@ export function createRestClient({
         perMinute: perMinute(tier),
         thisMonth: usedThisMonth(at, tier),
         ...(cap ? { perMonth: cap, remaining: Math.max(0, cap - usedThisMonth(at, tier)) } : {}),
-        ...(blocked > at ? { blockedUntil: budget.blockedUntil[tier] } : {}),
+        /* remaining рядом с blockedUntil сбивал с толку: остаток есть, а запросы не идут. */
+        ...(blocked > at
+          ? {
+              blockedUntil: budget.blockedUntil[tier],
+              usableNow: false,
+              note: `remaining — месячный остаток; blockedUntil — Figma сама закрыла tier ${tier} до этого времени (Retry-After из 429), до него запросы не уходят и остаток не тратится.`,
+            }
+          : {}),
       };
     }
     const type = limitType();

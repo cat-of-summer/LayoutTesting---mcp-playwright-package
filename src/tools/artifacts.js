@@ -13,6 +13,7 @@ import { readFile, readdir, stat } from 'node:fs/promises';
 import { CONFIG, DIRS, BROWSERS, VIEWPORTS } from '../config.js';
 import { listRuns, pruneRuns } from '../artifacts.js';
 import { listSessions } from '../browser/pool.js';
+import { gpuInfo } from '../browser/gpu.js';
 import { listProfiles } from '../browser/profiles.js';
 import { readLocalFile } from '../checks/static.js';
 import { ALL_CHECKS } from '../audit.js';
@@ -291,6 +292,9 @@ export async function buildStandInfo({ update, selection = resolveSelection('all
        должен увидеть это здесь, а не по ошибке «раздел не найден» посреди работы. */
     guide: await guideInfo(),
     chromePath: CONFIG.chromePath || '(не задан)',
+    /* Видеокарта для WebGL редактора Figma: включена ли, какой рендерер получила, а если нет -
+       почему. Без этого медленный редактор не отличить от стенда без проброшенной видеокарты. */
+    gpu: gpuInfo(),
     browsers: BROWSERS,
     viewports: VIEWPORTS,
     checks: ALL_CHECKS,

@@ -30,6 +30,7 @@ import { DIRS } from '../constants.js';
 import { round } from './css.js';
 import { getRestClient } from './rest.js';
 import { readCopy } from './copies.js';
+import { noteStale } from './progress.js';
 import { groupRefs, parseFigmaRef, refOf } from './url.js';
 
 /**
@@ -583,17 +584,26 @@ async function syncFile({ fileKey, nodeIds, wholeFile }, ctx) {
    * «снимал редактором» и «снимал REST» различаются тем, что попало в снимок.
    */
   const tokenOk = client.usable ? await client.usable() : true;
-  const restOk = channel !== 'editor' && tokenOk;
+  /*
+   * Закрыт ли tier 1 (узлы, рендеры, файл) прямо сейчас. Токен есть, а запросы к файлам не
+   * уходят - это не "REST доступен": отказ редактора тогда отправлял вызов в заведомый 429, и
+   * агент видел две разные ошибки вместо одной сводной.
+   */
+  const tier1 = tokenOk && client.tier1Note ? await client.tier1Note().catch(() => null) : null;
+  const tier1Closed = Boolean(tier1 && (tier1.blockedUntil || tier1.remaining === 0));
+  const restOk = channel !== 'editor' && tokenOk && !tier1Closed;
   const editorOk = channel !== 'rest' && Boolean(editor) && (await editor.usable(fileKey));
   /* Причина отказа редактора — по этому файлу: «только просмотр» и «вход не удался» лечатся по-разному. */
   const editorWhy = async () => (editor?.why ? await editor.why(fileKey) : null) || 'figma_status покажет причину и что с ней делать.';
+  const restWhy = () => (tier1Closed ? `REST: ${tier1.note}` : 'токена REST нет');
   if (channel === 'editor' && !editorOk) {
     throw new Error(`Канал редактора недоступен: ${await editorWhy()}`);
   }
   if (!restOk && !editorOk) {
+    if (channel === 'rest' && tier1Closed) throw new Error(`Figma недоступна по REST: ${tier1.note}`);
     throw new Error(
       editor && channel !== 'rest'
-        ? `Figma недоступна: токена REST нет, а канал редактора для файла не годится. ${await editorWhy()}`
+        ? `Figma недоступна обоими каналами. ${restWhy()}; канал редактора: ${await editorWhy()}`
         : 'Figma недоступна: нет ни токена REST (FIGMA_TOKEN), ни входа в редактор (FIGMA_EMAIL и FIGMA_PASSWORD или сохранённое состояние). Подробности — figma_status.',
     );
   }
@@ -619,7 +629,19 @@ async function syncFile({ fileKey, nodeIds, wholeFile }, ctx) {
     /* Файл целиком обычно огромен, а человеку нужен список кадров, чтобы выбрать. Глубина 2 —
        это страницы и их кадры верхнего уровня. */
     let pages;
-    if (restOk) {
+    /* Редактор первым: список кадров у него бесплатный, а REST тратит запрос tier 1 из двадцати
+       в месяц. REST - запасной путь, если редактор отказал. */
+    if (editorOk) {
+      try {
+        pages = await editor.pages(fileKey);
+        out.channel = 'editor';
+      } catch (err) {
+        if (!restOk) throw tier1Closed ? Object.assign(err, { message: `${err.message} ${restWhy()}` }) : err;
+        out.editorFallback = err.message;
+      }
+    }
+    if (!pages) {
+      /* Сюда доходят, только когда REST годится: иначе отказ выше. */
       const res = await client.file(fileKey, { depth: 2 });
       spent.tier1 += 1;
       noteVersion(res.version);
@@ -638,9 +660,6 @@ async function syncFile({ fileKey, nodeIds, wholeFile }, ctx) {
             h: frame.absoluteBoundingBox?.height,
           })),
       }));
-    } else {
-      pages = await editor.pages(fileKey);
-      out.channel = 'editor';
     }
     meta.checkedAt = stamp();
     /* Имена кадров и страниц — по всему файлу, а не по отданному срезу: по ним комментарий на
@@ -712,7 +731,10 @@ async function syncFile({ fileKey, nodeIds, wholeFile }, ctx) {
         }
         fetched = { channel: 'editor', version: version || localVersion(now()), entries: dump.nodes || {}, extras: dump };
       } catch (err) {
-        if (channel === 'editor' || !restOk) throw err;
+        if (channel === 'editor' || !restOk) {
+          if (tier1Closed && channel !== 'editor' && !err.message.includes(tier1.note)) err.message = `${err.message} ${restWhy()}`;
+          throw err;
+        }
         out.editorFallback = err.message;
       }
     }
@@ -853,7 +875,19 @@ export async function ensureNodes(fileKey, nodeIds, { client = getRestClient(), 
   }
   let requests = null;
   if (missing.length) {
-    ({ requests } = await syncOnce(fileKey, missing, { client, cacheDir, editor }));
+    try {
+      ({ requests } = await syncOnce(fileKey, missing, { client, cacheDir, editor }));
+    } catch (err) {
+      /* Оба канала отказали: старый снимок с возрастом лучше отказа - вёрстка редко ждёт
+         последней правки дизайнера, а REST может быть закрыт на сутки. Не нашлось - отказ как был. */
+      const old = await staleNodes(fileKey, missing, { cacheDir, reason: err.message });
+      if (!old) throw err;
+      for (const [id, hit] of old) {
+        found.set(id, hit);
+        noteStale(hit.stale);
+      }
+      return { found, requests, stale: [...old.values()].map((hit) => hit.stale) };
+    }
     for (const id of missing) {
       const hit = await findNode(fileKey, id, { cacheDir });
       if (!hit) throw new Error(`Узел ${id} не найден в файле ${fileKey}: неверный id, либо узел удалён из макета.`);
@@ -863,11 +897,41 @@ export async function ensureNodes(fileKey, nodeIds, { client = getRestClient(), 
   return { found, requests };
 }
 
+/**
+ * Узлы из любых снимков кэша, без оглядки на версию: свежие первыми. Всё или ничего - половина
+ * узлов из прошлой недели и отказ по остальным запутали бы сильнее честного отказа.
+ */
+export async function staleNodes(fileKey, ids, { cacheDir = DIRS.figma, reason = null, now = Date.now() } = {}) {
+  const out = new Map();
+  for await (const snapshot of knownSnapshots(fileKey, { cacheDir })) {
+    for (const id of ids) {
+      if (out.has(id) || !snapshot.nodes[id]) continue;
+      const ageHours = snapshot.fetchedAt ? Math.round(((now - Date.parse(snapshot.fetchedAt)) / 3600000) * 10) / 10 : null;
+      out.set(id, {
+        snapshot,
+        node: snapshot.nodes[id],
+        fileKey,
+        stale: strip({
+          node: refOf(fileKey, id),
+          fetchedAt: snapshot.fetchedAt,
+          ageHours,
+          version: snapshot.version,
+          channel: snapshot.channel,
+          note: `Figma сейчас недоступна, узел взят из снимка от ${String(snapshot.fetchedAt || '?').slice(0, 16).replace('T', ' ')} UTC${ageHours != null ? ` (${ageHours} ч назад)` : ''}: правки дизайнера после этого в нём не видны. Свежий снимок — figma_sync с refresh, когда канал оживёт.`,
+          reason: reason ? String(reason).slice(0, 400) : undefined,
+        }),
+      });
+    }
+    if (out.size === ids.length) return out;
+  }
+  return null;
+}
+
 export async function ensureNode(input, options = {}) {
   const { fileKey, nodeId } = parseFigmaRef(input);
   if (!nodeId) throw new Error('Нужен узел, а не файл целиком: ссылка с node-id или запись ключ:id.');
-  const { found, requests } = await ensureNodes(fileKey, [nodeId], options);
-  return { ...found.get(nodeId), fileKey, nodeId, requests };
+  const { found, requests, stale } = await ensureNodes(fileKey, [nodeId], options);
+  return { ...found.get(nodeId), fileKey, nodeId, requests, ...(stale ? { stale: stale[0] } : {}) };
 }
 
 /* Сколько сырых совпадений собирает поиск: ранжирование и limit — уже после, в rankHits. */

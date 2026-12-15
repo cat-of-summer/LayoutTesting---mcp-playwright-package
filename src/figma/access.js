@@ -99,15 +99,50 @@ export async function channelAdvice(fileKey, { except = null, client = getRestCl
 registerAccessProbe((fileKey) => fileAccess(fileKey));
 
 /*
- * Команда для неявной копии. FIGMA_DUPLICATE_TEAM — решение владельца стенда заранее, вопросов
- * нет. Иначе — форма человеку в клиенте: команду выбирает он, агент в обмене не участвует. Клиент
- * без форм — отказ с подсказкой, как решить это явно.
+ * Выбор команды для копий, сделанный человеком однажды. Спрашивать каждый раз незачем: решение
+ * "куда класть чужие макеты" не меняется от файла к файлу, а клиент без форм (Claude Code) из-за
+ * вопроса на каждом файле оставлял путь копии нерабочим.
  */
-export async function chooseCopyTeam(fileKey, teams, { team = FIGMA.duplicateTeam, access: readAccess = fileAccess } = {}) {
+export const TEAM_FILE = path.join(DIRS.state, 'figma', 'duplicate-team.json');
+
+export async function savedTeam({ file = TEAM_FILE } = {}) {
+  try {
+    return JSON.parse(await fs.readFile(file, 'utf8'))?.team || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function rememberTeam(team, { file = TEAM_FILE } = {}) {
+  if (!team) return;
+  try {
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, JSON.stringify({ team, at: new Date().toISOString() }, null, 2), 'utf8');
+  } catch {
+    /* Не запомнили - спросят ещё раз, это не повод срывать копию. */
+  }
+}
+
+const sameTeam = (teams, name) => teams.find((item) => item.trim().toLowerCase() === String(name).trim().toLowerCase()) ?? null;
+
+/*
+ * Команда для неявной копии, по порядку: FIGMA_DUPLICATE_TEAM (решение владельца стенда заранее);
+ * выбор, запомненный в state; единственная команда аккаунта - без вопроса, выбирать не из чего;
+ * форма человеку в клиенте, ответ запоминается. Клиент без форм - отказ со списком команд:
+ * агент спрашивает человека один раз, figma_sync с duplicate запоминает ответ.
+ */
+export async function chooseCopyTeam(
+  fileKey,
+  teams,
+  { team = FIGMA.duplicateTeam, access: readAccess = fileAccess, ask = askHuman, teamFile = TEAM_FILE } = {},
+) {
   if (team) return team;
+  const saved = await savedTeam({ file: teamFile });
+  if (saved && sameTeam(teams, saved)) return sameTeam(teams, saved);
+  if (teams.length === 1) return teams[0];
   const access = await readAccess(fileKey).catch(() => null);
   const title = access?.name ? `«${access.name}» (${fileKey})` : fileKey;
-  const answer = await askHuman(
+  const answer = await ask(
     `Файл Figma ${title} открыт аккаунту стенда только на просмотр — в этом режиме макет не снять. ` +
       'Скопировать его в черновики команды аккаунта стенда и работать с копией? Копию увидят участники команды; ' +
       'правки дизайнера в оригинале в неё не попадут — стенд скажет, когда копия отстанет.',
@@ -117,10 +152,13 @@ export async function chooseCopyTeam(fileKey, teams, { team = FIGMA.duplicateTea
       required: ['team'],
     },
   );
-  if (answer.action === 'accept' && answer.content.team) return answer.content.team;
+  if (answer.action === 'accept' && answer.content.team) {
+    await rememberTeam(answer.content.team, { file: teamFile });
+    return answer.content.team;
+  }
   if (answer.action === 'unsupported') {
     return {
-      declined: `Спросить человека, в какую команду копировать, нечем: клиент не поддерживает формы (elicitation). Команды аккаунта: ${teams.join(', ')}. Спросите человека и вызовите figma_sync с duplicate: "<команда>" — или задайте FIGMA_DUPLICATE_TEAM в .env стенда.`,
+      declined: `У аккаунта стенда несколько команд: ${teams.join(', ')}, а клиент не поддерживает формы, чтобы спросить человека самому. Копия чужого макета будет видна участникам выбранной команды, поэтому выбирает человек — спросите его один раз и вызовите figma_sync с duplicate: "<команда>": стенд запомнит выбор, дальше копии пойдут туда без вопросов (насовсем - FIGMA_DUPLICATE_TEAM в .env стенда).`,
     };
   }
   return { declined: 'человек отказался копировать файл в черновики. Остаются edit-доступ от владельца или канал ui: figma_inspect и figma_export с channel: "ui".' };

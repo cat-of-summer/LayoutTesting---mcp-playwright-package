@@ -11,6 +11,9 @@
 | Файл открыт только на просмотр | копию в черновики стенд делает сам на первом `figma_*` (форма человеку или `FIGMA_DUPLICATE_TEAM`); отказ или клиент без форм - вопрос человеку: edit-доступ или `figma_sync` с `duplicate: "<команда>"`; иначе - канал ui: `figma_inspect` и `figma_export` с `channel: "ui"` |
 | "Месячный лимит места View/Collab исчерпан", `rest.tier1.remaining: 0` | REST до следующего месяца молчит: редактор для файла, копия в черновики или канал ui; `FIGMA_SEAT=full`, если место на деле Full |
 | В ответах `copy.stale` | дизайнер правил оригинал после копирования: `figma_sync` с `duplicate` снова |
+| Редактор: "файл ещё грузится" | тяжёлый файл открывается дольше срока `FIGMA_EDITOR_OPEN_MS`: повторить вызов, он продолжит ждать ту же загрузку; проверка - `figma_status` с `figma` и `deep: true` (время до Plugin API, рендерер, скриншот при сбое) |
+| В ответе `staleSnapshot` | оба канала отказали, узел отдан из старого снимка: смотреть `ageHours`, свежий снимок - когда откроется редактор или REST |
+| Нужно свойство, которого нет в `figma_inspect` | `figma_script`: встроенные props, layout, typography, variables, styles, components, rest или свой скрипт, только чтение |
 | Сверить не с чем: снимка узла нет | `figma_compare` с `image` - PNG из экспорта Figma, только `mode: "pixel"` |
 | Кадров в файле больше сотни | `figma_sync` без node-id с `page` и `offset` |
 | Не знаю, где лежит узел из задачи, кто его родитель | `path` в ответе `figma_inspect` и `figma_sync` |

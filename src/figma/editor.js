@@ -28,12 +28,15 @@
  * снова показывал ready — агент повторял тот же вызов, не видя причины.
  */
 import fs from 'node:fs/promises';
+import path from 'node:path';
 import { FIGMA } from '../constants.js';
+import { artifactRef, newRunId, runDir } from '../artifacts.js';
 import { closeSession, createSession } from '../browser/pool.js';
 import { exportState, statePath } from '../browser/storage.js';
 import { closeHandoff, handoffOpen, handoffStatus, openHandoff } from '../browser/handoff.js';
 import { TOKEN_SCOPES } from './api.js';
-import { loginConfigured, redact, registerTokenIssuer } from './auth.js';
+import { loginConfigured, redact, registerTokenIssuer, standAccount } from './auth.js';
+import { progress } from './progress.js';
 import { readCopy, writeCopy } from './copies.js';
 import { waitForDownload } from '../browser/downloads.js';
 import { PANEL_SNAPSHOT } from './ui.js';
@@ -86,6 +89,8 @@ async function stateExists() {
 
 let current = null;
 let idleTimer = null;
+/** Отсрочка закрытия вкладки, в которой файл не догрузился за вызов: её подхватывает следующий. */
+let loadTimer = null;
 let queue = Promise.resolve();
 /** Сколько операций с файлом ждут или идут: по нему отказывают сверх FIGMA.editorQueueMax. */
 let pending = 0;
@@ -166,24 +171,33 @@ function fail(state, reason) {
   return new EditorUnavailable(reason, state);
 }
 
-function setFile(fileKey, state, reason = null) {
-  files.set(fileKey, { state, at: new Date().toISOString(), ...(reason ? { reason: redact(reason) } : {}) });
+function setFile(fileKey, state, reason = null, diag = null) {
+  files.set(fileKey, { state, at: new Date().toISOString(), ...(reason ? { reason: redact(reason) } : {}), ...(diag ? { diag } : {}) });
 }
 
 /** Отказ по одному файлу: вход в аккаунт исправен, общее состояние не трогается. */
-function failFile(fileKey, state, reason) {
-  setFile(fileKey, state, reason);
-  return new EditorUnavailable(reason, state);
+function failFile(fileKey, state, reason, diag = null) {
+  setFile(fileKey, state, reason, diag);
+  return Object.assign(new EditorUnavailable(reason, state), diag ? { diag } : {});
+}
+
+/** Забыть состояние файла: figma_status с refresh проверяет его заново, а не отвечает из памяти. */
+export function editorForget(fileKey) {
+  files.delete(fileKey);
 }
 
 /** Что делать с файлом на просмотр — одним текстом для ошибки, figma_status и подсказок. */
 export function viewOnlyReason(fileKey, by = 'editor') {
   const how = by === 'rest' ? 'роль viewer по /v1/files/:key/meta' : 'в редакторе вместо инструментов кнопка «Ask to edit»';
+  const invite = standAccount()
+    ? `Готовое действие для человека: пригласить ${standAccount()} в файл с правом can edit (Share → ввести почту → can edit). `
+    : '';
   return (
-    `Аккаунту стенда файл ${fileKey} открыт только на просмотр (${how}): Plugin API в этом режиме нет, повторы не помогут. ` +
-    'Выходы: edit-доступ от владельца файла; копия в черновики — figma_sync с duplicate: "<команда>", команду называет человек ' +
-    '(сам стенд копирует, если задан FIGMA_DUPLICATE_TEAM или клиент умеет спрашивать человека формой); иначе — канал ui: ' +
-    'figma_inspect и figma_export с channel: "ui" снимают значения с панели свойств и выгружают кнопкой Export.'
+    `Файл ${fileKey} открыт аккаунту стенда${standAccount() ? ` ${standAccount()}` : ''} только на просмотр (${how}): Plugin API в этом режиме нет, повторы не помогут. ` +
+    invite +
+    'Выходы: edit-доступ от владельца файла; копия в черновики — figma_sync с duplicate: "<команда>" (одна команда у аккаунта ' +
+    'берётся сама, выбор из нескольких стенд запоминает); иначе — канал ui: figma_inspect и figma_export с channel: "ui" ' +
+    'снимают значения с панели свойств и выгружают кнопкой Export, около минуты на узел.'
   );
 }
 
@@ -208,6 +222,7 @@ function scheduleIdle() {
 
 async function closeEditor(reason = 'closed') {
   clearTimeout(idleTimer);
+  clearTimeout(loadTimer);
   if (!current) return false;
   const { session } = current;
   current = null;
@@ -219,7 +234,15 @@ async function closeEditor(reason = 'closed') {
 
 async function ensureSession() {
   if (current && !current.session.page.isClosed()) return current;
-  const profile = { browser: 'chromium', viewport: '1600x1000', userAgent: DESKTOP_UA, extraHTTPHeaders: HEADERS };
+  /*
+   * gpu: холст Figma рисуется WebGL, и без видеокарты это программный SwiftShader: тяжёлый файл
+   * грузился дольше минуты. Видеокарта - только этому браузеру (src/browser/gpu.js, LT_GPU):
+   * скриншоты остальных сессий сверяются с эталонами, снятыми на SwiftShader. Нет устройства или
+   * рендер всё равно программный - тот же chromium без GPU, причина в stand_info.gpu.
+   * 1280x800, а не 1600x1000: без GPU работа рендера растёт с числом пикселей. Панель свойств и
+   * Layers канала ui на этой ширине видны.
+   */
+  const profile = { browser: 'chromium', viewport: '1280x800', gpu: true, userAgent: DESKTOP_UA, extraHTTPHeaders: HEADERS };
   if (await stateExists()) profile.storageState = editorStateName();
   current = { session: await createSession(profile, { owned: 'internal' }), fileKey: null, awaitingOtp: false };
   return current;
@@ -261,6 +284,8 @@ async function fileUsable(fileKey, { copy: mayCopy = true } = {}) {
     if (entry?.state === 'timeout') return !fresh(entry, TIMEOUT_COOLDOWN_MS);
     return !(entry?.state === 'error' && fresh(entry, COOLDOWN_MS));
   }
+  /* Файл грузится во вкладке: следующий вызов продолжает ждать его, а не отказывает. */
+  if (files.get(fileKey)?.state === 'loading') return true;
   if (accessProbe) {
     const role = (await accessProbe(fileKey).catch(() => null))?.role;
     if (role === 'viewer') setFile(fileKey, 'view_only', viewOnlyReason(fileKey, 'rest'));
@@ -286,10 +311,23 @@ export async function editorWhy(fileKey = null) {
   if (refused && entry?.state === 'view_only') {
     return `Аккаунту стенда файл ${fileKey} открыт только на просмотр, Plugin API нет; копия в черновики не сделана: ${refused.reason}`;
   }
-  if (entry?.reason && entry.state !== 'ready') return entry.reason;
+  if (entry?.reason && entry.state !== 'ready') return `${entry.reason}${rememberedNote(entry)}`;
   if (status.reason) return status.reason;
   if (!loginConfigured() && !(await stateExists())) return 'Входа в редактор нет: FIGMA_EMAIL и FIGMA_PASSWORD не заданы, сохранённого входа нет.';
   return `Канал редактора в состоянии ${status.state}: figma_status покажет причину.`;
+}
+
+const hhmm = (ms) => new Date(ms).toISOString().slice(11, 16);
+
+/**
+ * Пометка "отказ из памяти": повторный вызов получал тот же текст за секунду и выглядел как
+ * новая попытка. Теперь видно, когда отказ случился, когда канал попробует снова и как сразу.
+ */
+function rememberedNote(entry) {
+  const ttl = { error: COOLDOWN_MS, timeout: TIMEOUT_COOLDOWN_MS, view_only: ACCESS_TTL_MS, no_access: ACCESS_TTL_MS }[entry.state];
+  if (!ttl || !entry.at) return '';
+  const at = Date.parse(entry.at);
+  return ` [Отказ запомнен в ${hhmm(at)} UTC и взят из памяти: новая попытка - после ${hhmm(at + ttl)} UTC, сразу - figma_status с figma и refresh: true.]`;
 }
 
 /** Состояние канала по одному файлу — для figma_status с figma и для подсказок. */
@@ -298,8 +336,12 @@ export async function editorFileStatus(fileKey) {
   const copy = await readCopy(fileKey);
   return {
     state: entry?.state ?? 'unknown',
+    /* unknown: файл в этом процессе ещё не открывался, и "годится" - это допущение, а не проверка. */
+    verified: Boolean(entry && entry.state !== 'loading'),
     ...(entry?.at ? { at: entry.at } : {}),
     ...(entry?.reason ? { reason: entry.reason } : {}),
+    ...(entry?.diag ? { diag: entry.diag } : {}),
+    ...(entry?.openMs ? { openMs: entry.openMs } : {}),
     ...(copy ? { copy } : {}),
   };
 }
@@ -309,6 +351,8 @@ export async function editorStatus() {
     mode: FIGMA.editor,
     configured: FIGMA.editor !== 'off' && (loginConfigured() || (await stateExists())),
     login: loginConfigured() ? 'env' : (await stateExists()) ? 'saved' : null,
+    /* Кого приглашать в файл: агенту нужна почта, чтобы дать человеку готовое действие. */
+    ...(standAccount() ? { account: standAccount() } : {}),
     storageState: editorStateName(),
     /* state — про вход в аккаунт. Открывается ли конкретный файл, видно в files. */
     ...status,
@@ -469,7 +513,19 @@ async function login(page, { otp } = {}) {
  * файле 2026-10-29): Plugin API в нём нет, и ждать window.figma дальше бессмысленно. Кнопок
  * с этим текстом несколько, видимая одна — поэтому textContent, а не innerText.
  */
-export async function fileOutcome(page, timeout = 60_000) {
+export async function fileOutcome(page, timeout = FIGMA.editorOpenMs, { tick = 15_000, onWait = null } = {}) {
+  /* Ждём кусками: между ними - сообщение о ходе, иначе минуты загрузки выглядят зависанием. */
+  const started = Date.now();
+  for (;;) {
+    const left = timeout - (Date.now() - started);
+    if (left <= 0 || page.isClosed()) return 'timeout';
+    const outcome = await fileOutcomeOnce(page, Math.min(left, tick));
+    if (outcome !== 'timeout') return outcome;
+    onWait?.(Date.now() - started);
+  }
+}
+
+async function fileOutcomeOnce(page, timeout) {
   const handle = await page
     .waitForFunction(
       () => {
@@ -493,7 +549,150 @@ export async function fileOutcome(page, timeout = 60_000) {
 }
 
 /** Открыть файл в редакторе. Если у файла есть копия в черновиках, открывается она. */
-async function openFile(fileKey) {
+/** Вкладка уже на этом файле? Адрес редактора - /design/<ключ>/<имя> (у старых - /file/). */
+export function onFile(url, target) {
+  try {
+    const [, kind, key] = new URL(url).pathname.split('/');
+    return (kind === 'design' || kind === 'file') && key === target;
+  } catch {
+    return false;
+  }
+}
+
+const seconds = (ms) => Math.round(ms / 1000);
+
+/**
+ * Сколько всего ждать загрузки одного файла, прежде чем признать её зависшей и закрыть вкладку.
+ * Вызовы ждут по FIGMA.editorOpenMs и передают ожидание друг другу, но не бесконечно.
+ */
+const LOAD_GIVEUP_CALLS = 3;
+
+/**
+ * Что видно во вкладке, когда файл не открылся: без этого диагноз сводился к "timeout", и было
+ * не понять, застряли на входе, на загрузке или на заглушке Figma. Скриншот - в артефакты.
+ */
+export async function diagnose(page, target, session = current?.session) {
+  const diag = { at: new Date().toISOString() };
+  try {
+    Object.assign(
+      diag,
+      await withDeadline(
+        page.evaluate(() => {
+          const text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
+          let renderer = null;
+          try {
+            const gl = document.createElement('canvas').getContext('webgl');
+            const info = gl && gl.getExtension('WEBGL_debug_renderer_info');
+            renderer = gl ? (info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : 'webgl') : null;
+          } catch {
+            renderer = null;
+          }
+          return {
+            title: document.title,
+            readyState: document.readyState,
+            figma: typeof window.figma,
+            canvases: document.querySelectorAll('canvas').length,
+            text: text.slice(0, 240),
+            webgl: renderer,
+            heapMb: performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1e6) : null,
+          };
+        }),
+        10_000,
+      ),
+    );
+  } catch (err) {
+    diag.evalError = String(err?.message || err).slice(0, 200);
+  }
+  try {
+    diag.url = page.url();
+  } catch {
+    /* Вкладка уже закрыта. */
+  }
+  const logs = session?.logs;
+  if (logs) {
+    const errors = [
+      ...logs.errors.slice(-5).map((item) => item.message),
+      ...logs.console.filter((item) => item.type === 'error').slice(-5).map((item) => item.text),
+    ].map((text) => redact(String(text).slice(0, 200)));
+    if (errors.length) diag.errors = errors;
+  }
+  try {
+    const file = path.join(await runDir(newRunId('figma-editor')), `editor-${target}.png`);
+    await page.screenshot({ path: file, timeout: 15_000 });
+    diag.screenshot = artifactRef(file).uri;
+  } catch {
+    /* Без скриншота диагноз беднее, но не повод терять остальное. */
+  }
+  return diag;
+}
+
+/** Диагноз одной строкой для текста ошибки. */
+export function diagText(diag) {
+  if (!diag) return '';
+  const parts = [];
+  if (diag.title) parts.push(`заголовок "${diag.title}"`);
+  if (diag.figma) parts.push(`window.figma: ${diag.figma}`);
+  if (diag.canvases != null) parts.push(`canvas: ${diag.canvases}`);
+  if (diag.webgl) parts.push(`WebGL: ${diag.webgl}${/swiftshader|llvmpipe/i.test(diag.webgl) ? ' (программный рендер: тяжёлые файлы грузятся минутами)' : ''}`);
+  if (!diag.webgl && diag.webgl !== undefined) parts.push('WebGL недоступен');
+  if (diag.heapMb) parts.push(`куча JS ${diag.heapMb} МБ`);
+  if (diag.errors?.length) parts.push(`ошибки консоли: ${diag.errors.slice(-3).join(' | ')}`);
+  if (diag.screenshot) parts.push(`скриншот вкладки: ${diag.screenshot}`);
+  return parts.length ? `Вкладка: ${parts.join('; ')}.` : '';
+}
+
+/**
+ * Файл не догрузился за вызов. Вкладка остаётся: следующий вызов продолжит ждать её с того же
+ * места. Никто не подхватил за FIGMA.editorOpenMs - вкладка уходит на about:blank и память
+ * освобождается; загрузка, идущая дольше LOAD_GIVEUP_CALLS сроков, признаётся зависшей.
+ */
+async function loadTimeout(fileKey, target, page) {
+  const elapsed = Date.now() - current.loading.since;
+  const diag = await diagnose(page, target);
+  if (elapsed >= FIGMA.editorOpenMs * LOAD_GIVEUP_CALLS) {
+    await release(page);
+    throw failFile(
+      fileKey,
+      'error',
+      `Редактор не открыл файл ${target} за ${seconds(elapsed)} с, загрузка признана зависшей, вкладка освобождена. ${diagText(diag)}`,
+      diag,
+    );
+  }
+  clearTimeout(loadTimer);
+  loadTimer = setTimeout(() => {
+    exclusive(async () => {
+      if (current?.loading?.target !== target || current.session.page !== page) return;
+      await release(page);
+      setFile(fileKey, 'error', `Файл ${target} не догрузился, и ожидание никто не продолжил: вкладка освобождена через ${seconds(FIGMA.editorOpenMs)} с.`, diag);
+    }).catch(() => {});
+  }, FIGMA.editorOpenMs);
+  loadTimer.unref?.();
+  throw failFile(
+    fileKey,
+    'loading',
+    `Файл ${target} ещё грузится в редакторе стенда: прошло ${seconds(elapsed)} с. Вкладка не закрыта - повторите вызов, ` +
+      `он продолжит ждать с этого места (до ${seconds(FIGMA.editorOpenMs)} с за вызов), а не начнёт загрузку заново. ${diagText(diag)}`,
+    diag,
+  );
+}
+
+/** Увести вкладку с файла: память рендерера Figma (сотни мегабайт) освобождается, вход остаётся. */
+async function release(page) {
+  clearTimeout(loadTimer);
+  if (current) {
+    current.loading = null;
+    current.fileKey = null;
+  }
+  await page.goto('about:blank', { timeout: 10_000 }).catch(() => {});
+}
+
+/**
+ * Открыть файл в редакторе. Если у файла есть копия в черновиках, открывается она.
+ *
+ * deadline - момент, к которому вызов должен ответить: вызов, простоявший в очереди за чужим,
+ * ждёт загрузку меньше, чтобы не пережить таймаут клиента.
+ */
+async function openFile(fileKey, { deadline = Date.now() + FIGMA.editorOpenMs } = {}) {
   await ensureSession();
   const page = current.session.page;
   const copy = await readCopy(fileKey);
@@ -503,18 +702,36 @@ async function openFile(fileKey) {
   }
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    await page.goto(fileUrl(target), { waitUntil: 'domcontentloaded', timeout: 60_000 });
-    const outcome = await fileOutcome(page);
+    const resume = attempt === 0 && current.loading?.target === target && onFile(page.url(), target);
+    if (resume) {
+      progress(`Файл ${target} уже грузится в редакторе стенда ${seconds(Date.now() - current.loading.since)} с: жду дальше, без перезагрузки.`);
+    } else {
+      progress(`Открываю файл ${target} в редакторе Figma стенда.`);
+      await page.goto(fileUrl(target), { waitUntil: 'domcontentloaded', timeout: 60_000 });
+      current.loading = { target, since: Date.now() };
+    }
+    clearTimeout(loadTimer);
+    const wait = Math.max(15_000, deadline - Date.now());
+    const outcome = await fileOutcome(page, wait, {
+      onWait: () => progress(`Файл ${target} грузится в редакторе: ${seconds(Date.now() - current.loading.since)} с.`),
+    });
+    if (outcome === 'timeout') return loadTimeout(fileKey, target, page);
+    const openMs = Date.now() - current.loading.since;
+    current.loading = null;
     if (outcome === 'ready') {
       current.fileKey = target;
       setStatus('ready');
       setFile(fileKey, 'ready');
+      files.get(fileKey).openMs = openMs;
+      progress(`Файл ${target} открыт за ${seconds(openMs)} с.`);
       return page;
     }
     if ((outcome === 'login' || outcome === 'anonymous') && attempt === 0) {
       await login(page);
       continue;
     }
+    /* Ниже - отказы: вкладку с файлом держать незачем, её память нужнее остальным сессиям. */
+    await release(page);
     if (outcome === 'blocked') throw fail('blocked', 'CloudFront отклонил браузер стенда (403) ещё до Figma.');
     if (outcome === 'webgl') throw fail('error', 'Редактор Figma сообщил, что WebGL недоступен: канал работает только в chromium стенда.');
     if (copy && (outcome === 'view' || outcome === 'no-access')) {
@@ -525,7 +742,13 @@ async function openFile(fileKey) {
       );
     }
     if (outcome === 'view') throw failFile(fileKey, 'view_only', viewOnlyReason(fileKey));
-    if (outcome === 'no-access') throw failFile(fileKey, 'no_access', `Аккаунту стенда не открыт файл ${fileKey}: доступ выдаёт владелец файла.`);
+    if (outcome === 'no-access') {
+      throw failFile(
+        fileKey,
+        'no_access',
+        `Аккаунту стенда${standAccount() ? ` ${standAccount()}` : ''} не открыт файл ${fileKey}: доступ выдаёт владелец файла${standAccount() ? ` - пригласить ${standAccount()} с правом can edit` : ''}.`,
+      );
+    }
     throw failFile(fileKey, 'error', `Редактор не отдал window.figma для файла ${target} (${outcome}).`);
   }
   throw fail('needs_login', 'После входа Figma всё равно открыла файл без аккаунта.');
@@ -843,11 +1066,16 @@ export async function admitted(job, { max = FIGMA.editorQueueMax, run = exclusiv
  * вкладка: следующая операция откроет файл заново, а не встанет за мёртвой.
  */
 async function inFile(fileKey, fn, arg) {
+  /* Срок считается от вызова, а не от выхода из очереди: иначе стоящий за чужой загрузкой
+     ждал бы её до конца, а потом ещё свой полный срок - дольше таймаута клиента. */
+  const deadline = Date.now() + FIGMA.editorOpenMs;
   return admitted(async () => {
-    const page = await openFile(fileKey);
+    const page = await openFile(fileKey, { deadline });
     scheduleIdle();
     try {
-      return JSON.parse(await withDeadline(page.evaluate(fn, arg), FIGMA.editorJobMs));
+      /* Строка - готовое выражение (figma_script): CDP выполняет его в обход CSP страницы. */
+      const job = typeof fn === 'string' ? page.evaluate(fn) : page.evaluate(fn, arg);
+      return JSON.parse(await withDeadline(job, FIGMA.editorJobMs));
     } catch (err) {
       if (err instanceof EditorUnavailable) throw err;
       if (err.code === 'timeout') {
@@ -862,6 +1090,31 @@ async function inFile(fileKey, fn, arg) {
     }
   });
 }
+
+const PROBE = async () =>
+  JSON.stringify({
+    pages: figma.root.children.length,
+    editorType: figma.editorType,
+    user: Boolean(figma.currentUser),
+  });
+
+/**
+ * Глубокая проверка для figma_status: открыть файл и дождаться window.figma. "usable: true" без
+ * неё - только допущение: файл, который ни разу не открылся, статус называл годным. Копию в
+ * черновики проверка не делает - это решение, а не ответ на вопрос.
+ */
+export async function editorCheck(fileKey) {
+  const started = Date.now();
+  try {
+    const res = await inFile(fileKey, PROBE, null);
+    return { ok: true, ms: Date.now() - started, openMs: files.get(fileKey)?.openMs ?? 0, ...res };
+  } catch (err) {
+    return { ok: false, ms: Date.now() - started, state: err.state ?? 'error', error: err.message, ...(err.diag ? { diag: err.diag } : {}) };
+  }
+}
+
+/** Скрипт figma_script: выражение собирает src/figma/scripts.js, здесь - только вкладка. */
+export const editorScript = (fileKey, expression) => withCopy(fileKey, () => inFile(fileKey, expression));
 
 export const editorDump = (fileKey, ids, { css = false } = {}) => withCopy(fileKey, () => inFile(fileKey, DUMP, { ids, withCss: css }));
 export const editorRender = (fileKey, items) => withCopy(fileKey, () => inFile(fileKey, RENDER, items));
@@ -913,7 +1166,8 @@ const SELECTED_ROWS = () =>
 async function openUi(page, fileKey, nodeId) {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     await page.goto(`${fileUrl(fileKey)}?node-id=${encodeURIComponent(nodeId.replace(/:/g, '-'))}`, { waitUntil: 'domcontentloaded', timeout: 60_000 });
-    const outcome = await fileOutcome(page);
+    progress(`Канал ui: открываю файл ${fileKey} на узле ${nodeId}.`);
+    const outcome = await fileOutcome(page, FIGMA.uiMaxMs);
     if ((outcome === 'login' || outcome === 'anonymous') && attempt === 0) {
       await login(page);
       continue;
@@ -965,12 +1219,18 @@ export function editorUiInspect(fileKey, nodeId, { depth = 0, maxNodes = 25 } = 
     const page = current.session.page;
     current.fileKey = null;
     scheduleIdle();
+    /* Потолок вызова: панель читается секундами на узел, и без него обход молчал минутами. */
+    const until = Date.now() + FIGMA.uiMaxMs;
     await openUi(page, fileKey, nodeId);
 
     const out = [{ id: nodeId, depth: 0, parent: null, snapshot: await page.evaluate(PANEL_SNAPSHOT) }];
     const queue = [{ id: nodeId, name: null, depth: 0 }];
     let truncated = false;
     while (queue.length && depth > 0) {
+      if (Date.now() >= until) {
+        truncated = 'time';
+        break;
+      }
       const item = queue.shift();
       if (item.depth >= depth) continue;
       if (item.name) await selectUi(page, fileKey, item);
@@ -979,11 +1239,12 @@ export function editorUiInspect(fileKey, nodeId, { depth = 0, maxNodes = 25 } = 
       const kids = (await page.evaluate(SELECTED_ROWS)).filter((kid) => kid.id !== item.id);
       if (!kids.length) continue;
       for (const kid of kids) {
-        if (out.length >= maxNodes) {
-          truncated = true;
+        if (out.length >= maxNodes || Date.now() >= until) {
+          truncated = out.length >= maxNodes ? 'limit' : 'time';
           break;
         }
         await selectUi(page, fileKey, kid);
+        progress(`Канал ui: снято ${out.length + 1} узлов.`);
         out.push({ id: kid.id, name: kid.name, depth: item.depth + 1, parent: item.id, snapshot: await page.evaluate(PANEL_SNAPSHOT) });
         if (kid.parent) queue.push({ ...kid, depth: item.depth + 1 });
       }
@@ -1331,6 +1592,9 @@ export const editorChannel = {
   usable: editorUsable,
   why: editorWhy,
   fileStatus: editorFileStatus,
+  check: editorCheck,
+  forget: editorForget,
+  script: editorScript,
   duplicate: editorDuplicate,
   uiInspect: editorUiInspect,
   uiExport: editorUiExport,

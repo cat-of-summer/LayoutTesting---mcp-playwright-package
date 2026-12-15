@@ -184,6 +184,8 @@ test('редактор по файлу: роль viewer по REST — канал
     const why = await editor.editorWhy('VIEWONLY7');
     assert.match(why, /только на просмотр/);
     assert.match(why, /duplicate/);
+    /* Готовое действие для человека: кого пригласить в файл. */
+    assert.match(why, /пригласить stand@example\.test/);
     assert.equal(await editor.editorUsable('EDITABLE7'), true);
     /* Вход в аккаунт исправен: общее состояние про вход, а не про файл. */
     const status = await editor.editorStatus();
@@ -203,10 +205,35 @@ test('команда для неявной копии: FIGMA_DUPLICATE_TEAM бе
   const teams = ['#dieztech', "Eugene's Starter team"];
   assert.equal(await chooseCopyTeam('KEY', teams, { team: "Eugene's Starter team" }), "Eugene's Starter team");
   /* Вне вызова инструмента спросить некого — как у клиента без elicitation. */
-  const refused = await chooseCopyTeam('KEY', teams, { team: '', access: async () => null });
+  const teamFile = path.join(os.tmpdir(), `lt-team-${process.pid}-${Date.now()}.json`);
+  const refused = await chooseCopyTeam('KEY', teams, { team: '', access: async () => null, teamFile });
   assert.match(refused.declined, /не поддерживает формы/);
   assert.match(refused.declined, /Eugene's Starter team/);
   assert.match(refused.declined, /FIGMA_DUPLICATE_TEAM/);
+  assert.match(refused.declined, /запомнит/);
+  await fs.rm(teamFile, { force: true });
+});
+
+test('команда для копии: единственная - без вопроса, выбор человека запоминается', async () => {
+  const { chooseCopyTeam, rememberTeam, savedTeam } = await import('../src/figma/access.js');
+  const teamFile = path.join(os.tmpdir(), `lt-team-${process.pid}-${Date.now()}-2.json`);
+  const never = async () => {
+    throw new Error('спрашивать не должны');
+  };
+  try {
+    assert.equal(await chooseCopyTeam('KEY', ['Solo team'], { team: '', ask: never, access: async () => null, teamFile }), 'Solo team');
+    /* Ответ из формы - в файл выбора; второй вызов уже не спрашивает. */
+    const picked = await chooseCopyTeam('KEY', ['A', 'B'], { team: '', access: async () => null, teamFile, ask: async () => ({ action: 'accept', content: { team: 'B' } }) });
+    assert.equal(picked, 'B');
+    assert.equal(await savedTeam({ file: teamFile }), 'B');
+    assert.equal(await chooseCopyTeam('KEY2', ['A', 'b'], { team: '', ask: never, access: async () => null, teamFile }), 'b');
+    /* Запомненной команды у аккаунта больше нет - снова вопрос, а не копия неизвестно куда. */
+    await rememberTeam('Gone', { file: teamFile });
+    const again = await chooseCopyTeam('KEY', ['A', 'B'], { team: '', access: async () => null, teamFile, ask: async () => ({ action: 'unsupported' }) });
+    assert.ok(again.declined);
+  } finally {
+    await fs.rm(teamFile, { force: true });
+  }
 });
 
 test('askHuman: форма уходит клиенту с elicitation, ответ и отказ различаются', async () => {

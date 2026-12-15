@@ -11,6 +11,9 @@ A quick-choice table: what you came with and what to look at it with.
 | The file is view-only | the stand makes a copy in drafts itself on the first `figma_*` (a form for the human or `FIGMA_DUPLICATE_TEAM`); a refusal or a client without forms - a question to the human: edit access or `figma_sync` with `duplicate: "<team>"`; otherwise the ui channel: `figma_inspect` and `figma_export` with `channel: "ui"` |
 | "The monthly limit of the View/Collab seat is spent", `rest.tier1.remaining: 0` | REST is silent until next month: the editor for the file, a copy in drafts or the ui channel; `FIGMA_SEAT=full` if the seat is actually Full |
 | `copy.stale` in the answers | the designer edited the original after copying: `figma_sync` with `duplicate` again |
+| Editor: "the file is still loading" | a heavy file opens longer than `FIGMA_EDITOR_OPEN_MS`: repeat the call, it keeps waiting for the same load; check with `figma_status` with `figma` and `deep: true` (time to the Plugin API, renderer, screenshot on failure) |
+| `staleSnapshot` in the answer | both channels refused, the node came from an older snapshot: mind `ageHours`, a fresh one comes when the editor or REST opens |
+| A property `figma_inspect` does not show | `figma_script`: built-in props, layout, typography, variables, styles, components, rest or your own script, read-only |
 | Nothing to compare with: no node snapshot | `figma_compare` with `image` - a PNG exported from Figma, `mode: "pixel"` only |
 | More than a hundred frames in the file | `figma_sync` without a node-id, with `page` and `offset` |
 | I do not know where the node from the task sits or who its parent is | `path` in the `figma_inspect` and `figma_sync` answers |

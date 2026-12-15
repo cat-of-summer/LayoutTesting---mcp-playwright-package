@@ -252,12 +252,14 @@ const EN = {
     'For wait: wait until the expression on the page becomes truthy — instead of a guessed pause',
   'Файл или узел: роль аккаунта на файле, годится ли для него редактор, копия в черновиках':
     'A file or a node: the account role on the file, whether the editor works for it, a copy in drafts',
-  'Файл открыт только на просмотр: сделать копию в черновики этой команды аккаунта стенда и снимать с неё. Команду называет человек; пустая строка — список команд':
-    "The file is view-only: make a copy in the drafts of this team of the stand account and pull from it. The human names the team; an empty string lists the teams",
-  'ui — значения с панели свойств интерфейса Figma, когда файл открыт только на просмотр; auto переходит на него сам':
-    'ui — values from the properties panel of the Figma interface, when the file is view-only; auto switches to it by itself',
-  'ui — кнопкой Export интерфейса Figma (render, svg); auto переходит сам':
-    'ui — via the Export button of the Figma interface (render, svg); auto switches by itself',
+  'Файл открыт только на просмотр: сделать копию в черновики этой команды аккаунта стенда и снимать с неё. Команду называет человек, стенд её запоминает; пустая строка — запомненная или единственная команда, иначе список команд':
+    "The file is view-only: make a copy in the drafts of this team of the stand account and pull from it. The human names the team, the stand remembers it; an empty string takes the remembered or the only team, otherwise lists the teams",
+  'ui — значения с панели свойств интерфейса Figma, когда файл открыт только на просмотр: медленно, около минуты на файл; auto сам в него не уходит':
+    'ui — values from the properties panel of the Figma interface, when the file is view-only: slow, about a minute per file; auto never switches to it by itself',
+  'С figma: открыть файл в редакторе и дождаться Plugin API — надёжный ответ, годится ли канал, ценой до минуты-трёх':
+    'With figma: open the file in the editor and wait for the Plugin API — a reliable answer whether the channel works, at the cost of up to one to three minutes',
+  'ui — кнопкой Export интерфейса Figma (render, svg), медленно; auto сам в него не уходит':
+    'ui — via the Export button of the Figma interface (render, svg), slow; auto never switches to it by itself',
   'Готовый PNG кадра вместо рендера Figma: lt://artifacts/… или http(s). Без снимка узла — только mode: "pixel" по кадру целиком':
     'A ready PNG of the frame instead of a Figma render: lt://artifacts/… or http(s). Without a node snapshot — only mode: "pixel" over the whole frame',
   'Для upload: пути к файлам относительно рабочего каталога стенда':
@@ -439,6 +441,16 @@ const EN = {
     "Unpin sticky and fixed for the shot: the header does not overlap",
   "Найти по словам в темах, инструментах и регламенте":
     "Search topics, tools and the handbook by words",
+  'Узел или файл: ссылка figma.com или ключ:id; узел приходит в скрипт как node':
+    'A node or a file: a figma.com link or key:id; the node reaches the script as node',
+  'Тело async-функции с return или одно выражение; доступны node, figma, args, helpers':
+    'The body of an async function with return, or a single expression; node, figma, args and helpers are available',
+  'Имя скрипта: без script — выполнить встроенный или сохранённый, со script — сохранить и выполнить':
+    'Script name: without script runs a built-in or saved one, with script saves and runs it',
+  'Параметры скрипта: приходят в него как args':
+    'Script parameters: they reach it as args',
+  'list — встроенные и сохранённые скрипты с кодом, remove — удалить сохранённый по name. По умолчанию run':
+    'list shows built-in and saved scripts with their code, remove deletes a saved one by name. run by default',
 };
 
 /**

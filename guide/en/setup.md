@@ -45,15 +45,16 @@ all. The ways out, most useful first:
 1. edit access for the stand account from the file owner - then everything works;
 2. a copy in the drafts of a team of the stand account, if the owner allowed copying. The first
    `figma_*` that goes into the file makes it itself: the team comes from `FIGMA_DUPLICATE_TEAM` in
-   the stand .env, and without it the human picks one in a client form - the agent does nothing,
+   the stand .env, else from the choice the stand remembered, else the only team of the account,
+   and out of several the human picks one in a client form (the choice is remembered) - the agent does nothing,
    the answer keeps `copy` with a "pulled from the copy" note. A client without forms or a refusal
    by the human - an explicit `figma_sync` with `duplicate: "<team>"` after asking the human
    (`duplicate: ""` returns the list of teams). The designer edits the original, not the copy:
    `copy.stale` in the answers means it is time to copy again;
 3. neither - the ui channel: `figma_inspect` and `figma_export` with `channel: "ui"` read values
    from the properties panel of the Figma interface and export with the Export button, the
-   comparison is `figma_compare` with `image` (a PNG from `figma_export`). `channel: "auto"` switches
-   to ui by itself. The other `figma_*` work on a snapshot and are unavailable without one: build the
+   comparison is `figma_compare` with `image` (a PNG from `figma_export`). The stand does not switch
+   to ui by itself: a node takes about a minute there, so `auto` refuses within seconds with a hint instead. The other `figma_*` work on a snapshot and are unavailable without one: build the
    structure from the `figma_inspect` tree with `depth`.
 
 Choosing between them is a question to the human before the markup, not a discovery in the middle

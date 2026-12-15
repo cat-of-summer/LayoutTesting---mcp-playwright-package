@@ -23,13 +23,15 @@ import { inlineImage } from '../checks/visual.js';
 import { checkFigmaApi } from '../figma/api-check.js';
 import { issueTokenNow, lastTokenIssue, resolveToken } from '../figma/auth.js';
 import { editorChannel, editorLogin, editorLogout, editorStatus } from '../figma/editor.js';
-import { channelAdvice, fileAccess } from '../figma/access.js';
+import { channelAdvice, chooseCopyTeam, fileAccess, rememberTeam } from '../figma/access.js';
+import { progressServer } from '../figma/progress.js';
+import { BUILTIN, buildExpression, listScripts, loadScript, removeScript, saveScript } from '../figma/scripts.js';
 import { MISSING as UI_MISSING, parsePanel } from '../figma/ui.js';
 import { exportImages, exportRender, exportSvg } from '../figma/export.js';
 import { cssItems, outlineLines, textItems, unresolvedOf, usedVariables } from '../figma/inspect.js';
 import { assetInventory } from '../figma/assets.js';
 import { getRestClient } from '../figma/rest.js';
-import { addRequests, childNodes, ensureNode, ensureNodes, findNode, frameIndex, pathOf, rankHits, searchCached, searchRestDocument, strip, syncFigma, knownSnapshots } from '../figma/snapshot.js';
+import { addRequests, childNodes, ensureNode, ensureNodes, findNode, frameIndex, pathOf, rankHits, readMeta, searchCached, searchRestDocument, strip, syncFigma, knownSnapshots, MODEL as SNAPSHOT_MODEL } from '../figma/snapshot.js';
 import { compareHover, diffVariants, isStateVariant, pairSiblings, pickPair, stateBase } from '../figma/variants.js';
 import { hoverStyleDiff } from '../checks/interaction.js';
 import { groupRefs, parseFigmaRef, refOf } from '../figma/url.js';
@@ -68,9 +70,35 @@ let meCache = null;
 async function whoami(client, refresh) {
   if (!refresh && meCache && Date.now() - meCache.at < ME_TTL_MS) return meCache.value;
   const me = await client.me();
-  /* Почту не отдаём: агенту для работы достаточно знать, что вход под кем-то есть. */
+  /* Почта аккаунта стенда - в editor.account: её задаёт FIGMA_EMAIL, и она нужна, чтобы позвать
+     аккаунт в файл. Отсюда - только имя: почта владельца токена может отличаться. */
   meCache = { at: Date.now(), value: { handle: me.handle ?? null } };
   return meCache.value;
+}
+
+/**
+ * Что о файле уже лежит в снимках: корни, их возраст, версия и канал. Без этого при закрытом
+ * REST было непонятно, есть ли нужный файл среди закэшированных и насколько он свежий.
+ */
+export async function cacheOf(fileKey, { now = Date.now() } = {}) {
+  const meta = await readMeta(fileKey);
+  const roots = Object.entries(meta?.roots || {});
+  if (!roots.length) return { roots: 0 };
+  const ageH = (iso) => Math.round(((now - Date.parse(iso)) / 3600000) * 10) / 10;
+  const list = roots
+    .sort(([, a], [, b]) => String(b.fetchedAt).localeCompare(String(a.fetchedAt)))
+    .slice(0, 15)
+    .map(([id, entry]) =>
+      strip({
+        ref: refOf(fileKey, id),
+        name: meta.frames?.[id]?.name,
+        version: entry.version,
+        current: entry.version === meta.version && entry.model === SNAPSHOT_MODEL ? undefined : false,
+        channel: entry.channel,
+        ageHours: entry.fetchedAt ? ageH(entry.fetchedAt) : undefined,
+      }),
+    );
+  return strip({ roots: roots.length, version: meta.version, checkedAt: meta.checkedAt, shown: roots.length > list.length ? list.length : undefined, list });
 }
 
 async function cachedFiles() {
@@ -131,13 +159,27 @@ async function restBudgetNote(client, requests) {
 }
 
 /**
- * Почему снимать узел остаётся только с панели интерфейса Figma: файл на просмотр, копии нет.
- * null — канал ui тут не к месту, отказ надо показать как есть.
+ * Подсказка про канал ui к отказу: файл на просмотр, копии нет.
+ *
+ * Раньше auto уходил в ui сам и молчал: figma_inspect так висел 300 с, пока клиент его не
+ * оборвал. Канал ui - секунды на узел и минута на открытие файла, это решение агента, а не
+ * стенда: отказ приходит сразу, с ценой медленного пути. null - ui тут не поможет.
  */
-async function uiFallbackReason(fileKey, { exporting = false } = {}) {
+async function uiHint(fileKey, { exporting = false } = {}) {
   const status = await editorChannel.fileStatus(fileKey).catch(() => null);
   if (status?.state !== 'view_only' || status.copy) return null;
-  return `Файл открыт аккаунту только на просмотр, копии в черновиках нет, REST узел не отдал: ${exporting ? 'выгружено кнопкой Export интерфейса Figma' : 'значения сняты с панели свойств интерфейса Figma'} (канал ui).`;
+  return (
+    `Остался медленный путь - канал ui: ${exporting ? 'выгрузка кнопкой Export интерфейса Figma' : 'значения с панели свойств интерфейса Figma'}, ` +
+    `около минуты на открытие файла и секунды на узел, потолок ${Math.round(FIGMA.uiMaxMs / 1000)} с за вызов. Сам стенд в него не уходит: ` +
+    `вызовите ${exporting ? 'figma_export' : 'figma_inspect'} с channel: "ui".`
+  );
+}
+
+/** Дописать подсказку про ui к отказу снимка и бросить его дальше. */
+async function withUiHint(err, fileKey, options) {
+  const hint = await uiHint(fileKey, options);
+  if (hint && !err.message.includes('channel: "ui"')) err.message = `${err.message} ${hint}`;
+  return err;
 }
 
 /** Узел и потомки с панели свойств — figma_inspect с channel: "ui" или как запасной путь. */
@@ -157,7 +199,14 @@ async function runUiInspect(figma, { depth = 1, limit = 25, why = null } = {}) {
     source: 'ui',
     ...(why ? { why } : {}),
     nodes,
-    ...(res.truncated ? { truncated: `Показаны первые ${limit} узлов: глубже — figma_inspect с channel: "ui" по ссылке нужного потомка.` } : {}),
+    ...(res.truncated
+      ? {
+          truncated:
+            res.truncated === 'time'
+              ? `Вызов упёрся в потолок ${Math.round(FIGMA.uiMaxMs / 1000)} с (FIGMA_UI_MAX_MS): показано снятое за это время. Остальное — figma_inspect с channel: "ui" по ссылке нужного потомка.`
+              : `Показаны первые ${limit} узлов: глубже — figma_inspect с channel: "ui" по ссылке нужного потомка.`,
+        }
+      : {}),
     missing: UI_MISSING,
   };
 }
@@ -200,7 +249,14 @@ async function duplicateFiles(refs, team) {
   const out = {};
   for (const fileKey of keys) {
     const access = await fileAccess(fileKey, { refresh: true });
-    const res = await editorChannel.duplicate(fileKey, { team: team.trim() || null, sourceVersion: access?.version ?? null });
+    /* Команда не названа - тот же порядок, что у неявной копии: сохранённый выбор, единственная команда. */
+    const res = await editorChannel.duplicate(fileKey, {
+      team: team.trim() || null,
+      sourceVersion: access?.version ?? null,
+      choose: team.trim() ? null : (teams) => chooseCopyTeam(fileKey, teams),
+    });
+    /* Названная человеком команда запоминается: следующие копии идут туда без вопроса. */
+    if (res.needed && res.copy.team) await rememberTeam(res.copy.team);
     out[fileKey] = res.needed ? { copy: res.copy.copyKey, name: res.copy.name, team: res.copy.team } : { note: res.note };
   }
   return out;
@@ -217,6 +273,32 @@ const projectSchema = z
   .describe(d('Проект для сверки: url страницы — стенд сам заберёт её CSS, либо текст CSS или SCSS'));
 
 /** Кадры для разбора: из кэша, недостающие докачиваются одним снятием на файл. */
+/*
+ * Переменные файла целиком - тем же встроенным скриптом, что у figma_script. Снимки знают только
+ * переменные, привязанные к снятым узлам, и токен с другого экрана в :root не попадал. Только
+ * редактор: REST /variables закрыт для мест ниже Enterprise. Без редактора поле не появляется.
+ */
+async function fileVariables(frames) {
+  const keys = [...new Set(frames.map((frame) => parseFigmaRef(frame.ref).fileKey))];
+  const out = {};
+  for (const fileKey of keys) {
+    if (!(await editorChannel.usable(fileKey).catch(() => false))) continue;
+    try {
+      const res = await editorChannel.script(fileKey, buildExpression({ code: BUILTIN.variables.code }));
+      if (res.error || !Array.isArray(res.result) || !res.result.length) continue;
+      out[fileKey] = res.result;
+    } catch {
+      /* Переменные - дополнение к токенам: их отказ не роняет ответ. */
+    }
+  }
+  if (!Object.keys(out).length) return {};
+  const total = Object.values(out).flat().reduce((sum, c) => sum + c.variables.length, 0);
+  return {
+    fileVariables: keys.length === 1 ? out[keys[0]] : out,
+    fileVariablesNote: `Все локальные переменные файла (${total}), а не только привязанные к этим кадрам: значения по режимам, алиасы - по именам. Отдельно и с фильтром по коллекции - figma_script с name: "variables".`,
+  };
+}
+
 async function loadFrames(refs, client) {
   const frames = [];
   const requests = { tier1: 0, tier2: 0, tier3: 0 };
@@ -1077,7 +1159,9 @@ export async function runFigmaBehavior({ figma, limit, offset = 0 }) {
   };
 }
 
-export function register(server) {
+export function register(mcp) {
+  /* Каждый figma_* - в контексте прогресса: долгие шаги редактора сообщают клиенту, что вызов жив. */
+  const server = progressServer(mcp);
   server.registerTool(
     'figma_status',
     {
@@ -1097,9 +1181,10 @@ export function register(server) {
           .describe(d('check (по умолчанию) — проверить; login — войти в редактор заново или дозавершить вход кодом; logout — забыть сохранённый вход; token — выпустить токен REST через настройки аккаунта; разрешено заранее, человека не спрашивать')),
         otp: z.string().optional().describe(d('Код двухфакторной аутентификации, если Figma его запросила')),
         refresh: z.boolean().optional().describe(d('Заново спросить Figma, а не взять проверку из кэша на 10 минут')),
+        deep: z.boolean().optional().describe(d('С figma: открыть файл в редакторе и дождаться Plugin API — надёжный ответ, годится ли канал, ценой до минуты-трёх')),
       },
     },
-    async ({ action = 'check', otp, refresh = false, figma }) => {
+    async ({ action = 'check', otp, refresh = false, deep = false, figma }) => {
       let loginError = null;
       let tokenError = null;
       if (action === 'login') {
@@ -1185,12 +1270,24 @@ export function register(server) {
       let file = null;
       if (figma) {
         const { fileKey } = parseFigmaRef(figma);
+        /* refresh - проверить заново, а не ответить запомненным отказом редактора. */
+        if (refresh) editorChannel.forget(fileKey);
         const access = await fileAccess(fileKey, { refresh });
+        const check = deep ? await editorChannel.check(fileKey) : null;
         const usable = await editorChannel.usable(fileKey, { copy: false });
+        const fileStatus = await editorChannel.fileStatus(fileKey);
         file = {
           key: fileKey,
           ...(access ? { role: access.role, linkAccess: access.linkAccess, ...(access.name ? { name: access.name } : {}) } : {}),
-          editor: { usable, ...(await editorChannel.fileStatus(fileKey)) },
+          editor: {
+            usable,
+            ...fileStatus,
+            ...(check ? { check } : {}),
+            ...(!fileStatus.verified && usable && !check
+              ? { note: 'Файл в этом процессе ещё не открывался: usable — допущение. deep: true откроет его и дождётся Plugin API.' }
+              : {}),
+          },
+          cache: await cacheOf(fileKey),
         };
         const advice = await channelAdvice(fileKey);
         if (advice) file.advice = advice;
@@ -1228,7 +1325,7 @@ export function register(server) {
           .string()
           .optional()
           .describe(
-            d('Файл открыт только на просмотр: сделать копию в черновики этой команды аккаунта стенда и снимать с неё. Команду называет человек; пустая строка — список команд'),
+            d('Файл открыт только на просмотр: сделать копию в черновики этой команды аккаунта стенда и снимать с неё. Команду называет человек, стенд её запоминает; пустая строка — запомненная или единственная команда, иначе список команд'),
           ),
       },
     },
@@ -1280,7 +1377,7 @@ export function register(server) {
         channel: z
           .enum(['auto', 'ui'])
           .optional()
-          .describe(d('ui — значения с панели свойств интерфейса Figma, когда файл открыт только на просмотр; auto переходит на него сам')),
+          .describe(d('ui — значения с панели свойств интерфейса Figma, когда файл открыт только на просмотр: медленно, около минуты на файл; auto сам в него не уходит')),
       },
     },
     async ({ figma, mode = 'outline', depth, hidden = false, limit, offset = 0, channel = 'auto' }) => {
@@ -1289,10 +1386,7 @@ export function register(server) {
       try {
         found = await ensureNode(figma, { client: getRestClient(), editor: editorChannel });
       } catch (err) {
-        /* Снимок не снять ничем, а панель интерфейса открыта: лучше её значения, чем отказ. */
-        const why = await uiFallbackReason(parseFigmaRef(figma).fileKey);
-        if (!why) throw err;
-        return json(await runUiInspect(figma, { depth: Math.min(depth ?? 1, 2), limit: limit ?? 25, why }));
+        throw await withUiHint(err, parseFigmaRef(figma).fileKey);
       }
       const { snapshot, node, fileKey, requests } = found;
       const head = {
@@ -1563,6 +1657,7 @@ export function register(server) {
         ...(requests.tier1 || requests.tier2 || requests.tier3 ? { requests } : {}),
         ...(loaded ? { project: projectSummary(loaded) } : {}),
         ...tokens,
+        ...(await fileVariables(frames)),
       };
       return json(compact ? await compactReply('figma-tokens', result, { frames: result.frames }) : result);
     },
@@ -1943,6 +2038,66 @@ export function register(server) {
     async (args) => json(await runFigmaFind(args)),
   );
 
+  /*
+   * Свой вопрос к макету одним вызовом: JS против Plugin API во вкладке редактора, только чтение.
+   * Встроенные скрипты (props, layout, typography, css, rest, variables, styles, components)
+   * покрывают частые вопросы вёрстки; свой скрипт сохраняется по name и доступен всем агентам стенда.
+   */
+  server.registerTool(
+    'figma_script',
+    {
+      title: t({ ru: 'Скрипт по макету', en: 'Design script' }),
+      description: t({
+        ru: 'JS против Plugin API в редакторе стенда, только чтение: вытащить из макета ровно то, что нужно вёрстке, — свойства узлов, auto layout, сегменты текстов, переменные файла целиком, стили, свойства компонентов, узел в форме REST. Встроенные скрипты: props, layout, typography, css, rest, variables, styles, components (action: "list" — их код). Свой скрипт — тело async-функции с node, figma, args и helpers; с name сохраняется. Запись в файл заблокирована.',
+        en: 'JS against the Plugin API in the stand editor, read-only: pull exactly what the layout needs out of the design — node properties, auto layout, text segments, all file variables, styles, component properties, a node in REST form. Built-in scripts: props, layout, typography, css, rest, variables, styles, components (action: "list" shows their code). Your own script is the body of an async function with node, figma, args and helpers; with name it is saved. Writing to the file is blocked.',
+      }),
+      inputSchema: {
+        figma: z.string().optional().describe(d('Узел или файл: ссылка figma.com или ключ:id; узел приходит в скрипт как node')),
+        script: z.string().optional().describe(d('Тело async-функции с return или одно выражение; доступны node, figma, args, helpers')),
+        name: z.string().optional().describe(d('Имя скрипта: без script — выполнить встроенный или сохранённый, со script — сохранить и выполнить')),
+        args: z.record(z.string(), z.any()).optional().describe(d('Параметры скрипта: приходят в него как args')),
+        action: z.enum(['run', 'list', 'remove']).optional().describe(d('list — встроенные и сохранённые скрипты с кодом, remove — удалить сохранённый по name. По умолчанию run')),
+        compact: z.boolean().optional().describe(d('Полный ответ в артефакт, в контекст только счётчики и адрес файла')),
+      },
+    },
+    async ({ figma, script, name, args = {}, action = 'run', compact = false }) => {
+      if (action === 'list') return json(await listScripts());
+      if (action === 'remove') {
+        if (!name) throw new Error('Для remove нужен name.');
+        await removeScript(name);
+        return json({ removed: name });
+      }
+      if (!figma) throw new Error('Нужен figma: ссылка на узел (node-id) или на файл - для variables и styles узел не обязателен.');
+      let code = script;
+      let used = {};
+      if (script && name) {
+        await saveScript(name, script);
+        used = { saved: name };
+      } else if (!script && name) {
+        const saved = await loadScript(name);
+        code = saved.code;
+        used = { script: name, ...(saved.builtin ? { builtin: true } : {}) };
+      }
+      if (!code) throw new Error('Нужен script или name встроенного либо сохранённого скрипта (action: "list").');
+      const { fileKey, nodeId } = parseFigmaRef(figma);
+      const expression = buildExpression({ code, nodeId, args });
+      if (!(await editorChannel.usable(fileKey))) {
+        throw await withUiHint(
+          new Error(`figma_script работает только в канале редактора (Plugin API), а для файла ${fileKey} он недоступен: ${await editorChannel.why(fileKey)}`),
+          fileKey,
+        );
+      }
+      const res = await editorChannel.script(fileKey, expression);
+      if (res.error) throw new Error(`Скрипт${used.script ? ` «${used.script}»` : ''} отказал: ${res.error}`);
+      const out = { ref: nodeId ? refOf(fileKey, nodeId) : fileKey, ...used, ms: res.ms, result: res.result };
+      const size = JSON.stringify(out).length;
+      if (compact || size > 60_000) {
+        return json(await compactReply('figma-script', out, { ref: out.ref, ...used, ms: res.ms, bytes: size, ...(compact ? {} : { why: 'Ответ больше 60 000 знаков: полный - в артефакте full.' }) }));
+      }
+      return json(out);
+    },
+  );
+
   server.registerTool(
     'figma_variants',
     {
@@ -2064,7 +2219,7 @@ export function register(server) {
         channel: z
           .enum(['auto', 'ui'])
           .optional()
-          .describe(d('ui — кнопкой Export интерфейса Figma (render, svg); auto переходит сам')),
+          .describe(d('ui — кнопкой Export интерфейса Figma (render, svg), медленно; auto сам в него не уходит')),
         compact: z.boolean().optional().describe(d('Полный ответ в артефакт, в контекст только счётчики и адреса файлов')),
       },
     },
@@ -2085,14 +2240,13 @@ export function register(server) {
       }
       const options = { client: getRestClient(), editor: editorChannel };
       const withBudget = async (res) => ({ ...res, ...(await restBudgetNote(options.client, res.requests)) });
-      /* Рендер не снять ничем, а файл открыт на просмотр — выгрузка той же кнопкой Export, что у человека. */
+      /* Рендер не снять ничем, а файл открыт на просмотр: в отказе - как выгрузить кнопкой Export (канал ui). */
       const viaUi = async (run) => {
         try {
           return await run();
         } catch (err) {
-          const why = kind !== 'image' && !clip ? await uiFallbackReason(parseFigmaRef(figma[0]).fileKey, { exporting: true }) : null;
-          if (!why) throw err;
-          return runUiExport(figma, { kind, scale: scale ?? 1, why });
+          if (kind === 'image' || clip) throw err;
+          throw await withUiHint(err, parseFigmaRef(figma[0]).fileKey, { exporting: true });
         }
       };
       if (kind === 'svg') return reply(await viaUi(async () => withBudget(await exportSvg(figma, { ...options, geometry, dropBackground }))));

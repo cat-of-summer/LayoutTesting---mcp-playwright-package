@@ -56,6 +56,12 @@ export const PROFILE_DEFAULTS = {
   extraHTTPHeaders: null,
   /** {"www.example.com": "172.20.0.5"} — только chromium, аргумент запуска. */
   hostMap: null,
+  /**
+   * WebGL на видеокарте, а не на SwiftShader: отдельный процесс chromium, см. browser/gpu.js.
+   * Нужно редактору Figma. Обычным сессиям не включать: эталоны сняты на SwiftShader, и другой
+   * рендерер сдвигает пиксели.
+   */
+  gpu: false,
   /** Готовое состояние (куки и localStorage) при создании контекста — см. browser/storage.js. */
   storageState: null,
   /** block нужен обходу: иначе Service Worker отдаёт свой кэш вместо того, что отвечает сервер. */
@@ -135,6 +141,7 @@ export function normalizeProfile(input = {}) {
   /* hasTouch и isMobile — то, что уходит в контекст. touch: false при device снимает касания. */
   p.hasTouch = Boolean(p.touch);
   p.isMobile = Boolean(device?.isMobile);
+  p.gpu = Boolean(p.gpu);
   if (auth) p.httpCredentials = parseAuth(auth);
   /*
    * Одного снятия служебного CSS мало: reducedMotion по умолчанию reduce, а аккуратно
@@ -188,6 +195,8 @@ export function profileKey(profile) {
        meta viewport: эталон, снятый без них, с таким кадром сравнивать нельзя. */
     p.hasTouch ? 'touch' : '',
     p.isMobile ? 'mobile' : '',
+    /* Кадр с видеокарты рисует другой рендерер: с эталоном на SwiftShader его не сравнить. */
+    p.gpu ? 'gpu' : '',
   ];
   return parts.filter(Boolean).join('_');
 }

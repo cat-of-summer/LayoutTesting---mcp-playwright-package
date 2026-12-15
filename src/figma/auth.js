@@ -131,14 +131,18 @@ export function loginConfigured() {
   return Boolean(process.env.FIGMA_EMAIL?.trim() && process.env.FIGMA_PASSWORD);
 }
 
+/**
+ * Почта аккаунта стенда - не секрет, а адрес для приглашения. Отказ "файл открыт только на
+ * просмотр" без неё не давал готового действия: агент не мог сказать человеку, кого позвать в
+ * файл с правом can edit. Пароль и токены по-прежнему вычищаются из всех сообщений (redact).
+ */
+export function standAccount() {
+  return process.env.FIGMA_EMAIL?.trim() || null;
+}
+
 export function redact(value) {
   let out = String(value ?? '');
-  const secrets = [
-    process.env.FIGMA_TOKEN?.trim(),
-    process.env.FIGMA_PASSWORD,
-    process.env.FIGMA_EMAIL?.trim(),
-    issuedToken,
-  ];
+  const secrets = [process.env.FIGMA_TOKEN?.trim(), process.env.FIGMA_PASSWORD, issuedToken];
   for (const secret of secrets) {
     if (secret && secret.length >= 4) out = out.split(secret).join('***');
   }
