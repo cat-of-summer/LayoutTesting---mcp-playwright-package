@@ -59,6 +59,11 @@ recipes:
         - fonts-noto-cjk
         - fonts-liberation
         - fonts-dejavu-core
+        # EGL и драйвер d3d12 из mesa: через них chromium редактора Figma рисует WebGL на
+        # видеокарте (WSL2, docker-compose.gpu.yml). В базовом образе они уже есть как
+        # зависимости, здесь закреплены явно, чтобы смена базы не отключила видеокарту молча.
+        - libegl-mesa0
+        - libgl1-mesa-dri
 
     entrypoint: skip
 
