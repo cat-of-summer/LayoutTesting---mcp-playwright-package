@@ -30,6 +30,8 @@ import { diffBoxes, settleBoxes } from '../browser/boxes.js';
 import { profileKey } from '../browser/profile.js';
 import { evaluateOnPage } from '../browser/evaluate.js';
 import { getScript, listScripts, removeScript, saveScript } from '../browser/scripts.js';
+import { runOverUrls, waitForReady } from '../browser/eval-urls.js';
+import { withProgress } from '../figma/progress.js';
 import { addInjection, clearInjections, listInjections, removeInjection } from '../browser/inject.js';
 import { addRoute, clearRoutes, listRecorded, listRoutes } from '../browser/routes.js';
 import { cappedText, json, profileSchema } from './shared.js';
@@ -243,85 +245,107 @@ export function register(server) {
         name: z.string().optional().describe(d('Имя скрипта на стенде: с expression — сохранить и выполнить, без него — выполнить сохранённый')),
         urls: z.array(z.string()).optional().describe(d('Выполнить на каждой из этих страниц по очереди в текущей сессии')),
         restore: z.boolean().optional().describe(d('С urls: вернуться на исходную страницу')),
+        waitFor: z.string().optional().describe(d('Ждать перед скриптом: селектор или js: выражение')),
+        waitTimeout: z.number().optional().describe(d('Ждать waitFor, мс (10000)')),
+        timeLimit: z.number().optional().describe(d('С urls: предел, мс (240000), потом частичный ответ')),
+        resume: z.boolean().optional().describe(d('С urls: продолжить прерванный прогон')),
         action: z.enum(['run', 'list', 'remove']).optional().describe(d('list — сохранённые скрипты, remove — удалить по name. По умолчанию run')),
       },
     },
-    async ({ sessionId, expression, name, urls, restore = false, action = 'run' }) => {
-      if (action === 'list') return json({ scripts: await listScripts() });
-      if (action === 'remove') {
-        if (!name) throw new Error('Для remove нужен name.');
-        return json(await removeScript(name));
-      }
-      const session = getSession(sessionId);
-      const saved = name && expression ? await saveScript(name, expression) : null;
-      const source = expression ?? (name ? await getScript(name) : null);
-      if (!source) throw new Error('Нужен expression — или name сохранённого скрипта.');
-      const script = name ? { script: name, ...(saved ? { saved: true, ...(saved.replaced ? { replaced: true } : {}) } : {}) } : {};
+    async (args, extra) => withProgress(extra, () => browserEval(args, extra)),
+  );
 
-      if (urls?.length) {
-        /* Бюджет на страницу — доля общего предела: двадцать страниц не должны вытеснить друг друга. */
-        const budget = Math.max(500, Math.floor(CONFIG.maxTextBytes / urls.length));
-        const pages = [];
-        const origin = session.page.url();
-        for (const url of urls) {
-          try {
-            const navigation = await gotoAndSettle(session, url);
-            const result = await evaluateOnPage(session.page, source);
-            const serialized = JSON.stringify(result.value ?? null) ?? 'null';
-            pages.push({
-              url,
-              ...(navigation.status && navigation.status >= 400 ? { status: navigation.status } : {}),
-              type: result.type,
-              ...(serialized.length <= budget
-                ? { value: result.value ?? null }
-                : { value: cappedText(serialized, { max: budget }).text, valueSerialized: true, truncated: true }),
-              ...(result.note ? { note: result.note } : {}),
-            });
-          } catch (err) {
-            pages.push({ url, error: err.message.split('\n')[0] });
-          }
-        }
-        /* Возврат — новым переходом: открытый попап и заполненные поля так не вернуть, и об
-           этом сказано прямо, а не оставлено на удивление при следующем клике. */
-        let back = null;
-        if (restore && origin && origin !== 'about:blank') {
-          back = await gotoAndSettle(session, origin)
-            .then(() => `Сессия возвращена на ${origin} новым переходом: состояние страницы (попапы, поля, прокрутка) не восстановлено.`)
-            .catch((err) => `Вернуться на ${origin} не вышло: ${err.message.split('\n')[0]}`);
-        }
-        takeNavigationSince(session);
-        const cut = pages.some((p) => p.truncated) ? ' Часть значений обрезана — верните нужные поля, а не узел целиком.' : '';
-        return json({
-          ...script,
-          pages,
-          note: `${back ?? `Сессия осталась на последней странице: ${urls.at(-1)}; вернуться — restore: true.`}${cut}`,
-        });
-      }
+  /* Обработчик browser_eval - отдельной функцией: его оборачивает withProgress, чтобы прогон по
+     urls слал notifications/progress после каждой страницы. */
+  async function browserEval(
+    { sessionId, expression, name, urls, restore = false, action = 'run', waitFor, waitTimeout = 10000, timeLimit, resume = false },
+    extra,
+  ) {
+    if (action === 'list') return json({ scripts: await listScripts() });
+    if (action === 'remove') {
+      if (!name) throw new Error('Для remove нужен name.');
+      return json(await removeScript(name));
+    }
+    const session = getSession(sessionId);
+    const saved = name && expression ? await saveScript(name, expression) : null;
+    const source = expression ?? (name ? await getScript(name) : null);
+    if (!source) throw new Error('Нужен expression — или name сохранённого скрипта.');
+    const script = name ? { script: name, ...(saved ? { saved: true, ...(saved.replaced ? { replaced: true } : {}) } : {}) } : {};
 
-      const result = await evaluateOnPage(session.page, source);
-      /* Между вызовами страница могла перезагрузиться сама — тогда замер относится уже к
-         другой странице, и знать об этом надо до того, как по нему сделан вывод. */
-      const navigated = takeNavigationSince(session);
-      if (navigated) result.navigatedSince = navigated;
-      /*
-       * Страница возвращает что угодно: document.body.innerHTML боевого сайта — это мегабайты
-       * в одном ответе. Режем по сериализации, а не по самому значению: длина строки —
-       * единственная мера, общая для массива, объекта и текста.
-       */
-      const serialized = JSON.stringify(result.value ?? null) ?? 'null';
-      if (serialized.length <= CONFIG.maxTextBytes) return json({ ...script, ...result });
-      const part = cappedText(serialized, { max: CONFIG.maxTextBytes });
+    if (urls?.length) {
+      const origin = session.page.url();
+      const run = await runOverUrls(session, source, urls, {
+        waitFor,
+        waitTimeout,
+        timeLimit,
+        resume,
+        signal: extra?.signal,
+        capped: (text, max) => cappedText(text, { max }).text,
+      });
+      const { pages } = run;
+      /* Недоделанная по пределу страница ещё грузится: возврат подождёт её, но недолго. */
+      if (restore && session.evalActive) await Promise.race([session.evalActive, new Promise((r) => setTimeout(r, 10000))]);
+      /* Возврат — новым переходом: открытый попап и заполненные поля так не вернуть, и об
+         этом сказано прямо, а не оставлено на удивление при следующем клике. */
+      let back = null;
+      if (restore && origin && origin !== 'about:blank') {
+        back = await gotoAndSettle(session, origin)
+          .then(() => `Сессия возвращена на ${origin} новым переходом: состояние страницы (попапы, поля, прокрутка) не восстановлено.`)
+          .catch((err) => `Вернуться на ${origin} не вышло: ${err.message.split('\n')[0]}`);
+      }
+      takeNavigationSince(session);
+      const cut = pages.some((p) => p.truncated) ? ' Часть значений обрезана — верните нужные поля, а не узел целиком.' : '';
+      const last = pages.filter((p) => !p.resumed).at(-1)?.url ?? session.page.url();
+      const waited = pages.some((p) => p.waitFor) ? ` На части страниц waitFor не дождался (поле waitFor) - скрипт выполнен по тому, что было.` : '';
+      const notes = [`${back ?? `Сессия осталась на ${last}; вернуться — restore: true.`}${cut}${waited}`];
+      if (run.resumed) notes.unshift(`${run.resumed} страниц взяты из прерванного прогона (resumed: true), пройдены остальные.`);
+      else if (resume) notes.unshift('Прерванного прогона с тем же скриптом и waitFor в сессии нет - пройдено с начала.');
+      if (!run.remaining.length) return json({ ...script, pages, ...(run.resumed ? { resumed: run.resumed } : {}), note: notes.join(' ') });
+      const why =
+        run.stopReason === 'aborted'
+          ? 'Клиент оборвал вызов'
+          : `Предел времени ${Math.round(run.limitMs / 1000)} с (timeLimit, LT_EVAL_URLS_BUDGET_MS) исчерпан`;
       return json({
         ...script,
-        ...result,
-        value: part.text,
-        valueSerialized: true,
-        chars: part.chars,
-        truncated: true,
-        note: 'Значение не поместилось и сериализовано с обрезкой. Сузьте выражение: верните нужные поля, а не узел целиком.',
+        partial: true,
+        done: urls.length - run.remaining.length,
+        total: urls.length,
+        ...(run.resumed ? { resumed: run.resumed } : {}),
+        remaining: run.remaining.slice(0, 100),
+        pages,
+        note: `${why}: пройдено ${urls.length - run.remaining.length} из ${urls.length} за ${Math.round(run.elapsedMs / 1000)} с. Продолжить - тот же вызов с resume: true: снятые страницы вернутся из памяти сессии, пройдутся только remaining. ${notes.join(' ')}`,
       });
-    },
-  );
+    }
+
+    /* Ожидание и без urls: SPA, открытая browser_goto, тоже дорисовывается после load. */
+    const missed = waitFor ? await waitForReady(session.page, waitFor, waitTimeout) : null;
+    const result = await evaluateOnPage(session.page, source);
+    if (missed) {
+      result.waitFor = missed;
+      result.note = [result.note, `waitFor не дождался (${missed}) - скрипт выполнен по тому, что было.`].filter(Boolean).join(' ');
+    }
+    /* Между вызовами страница могла перезагрузиться сама — тогда замер относится уже к
+       другой странице, и знать об этом надо до того, как по нему сделан вывод. */
+    const navigated = takeNavigationSince(session);
+    if (navigated) result.navigatedSince = navigated;
+    /*
+     * Страница возвращает что угодно: document.body.innerHTML боевого сайта — это мегабайты
+     * в одном ответе. Режем по сериализации, а не по самому значению: длина строки —
+     * единственная мера, общая для массива, объекта и текста.
+     */
+    const serialized = JSON.stringify(result.value ?? null) ?? 'null';
+    if (serialized.length <= CONFIG.maxTextBytes) return json({ ...script, ...result });
+    const part = cappedText(serialized, { max: CONFIG.maxTextBytes });
+    return json({
+      ...script,
+      ...result,
+      value: part.text,
+      valueSerialized: true,
+      chars: part.chars,
+      truncated: true,
+      note: 'Значение не поместилось и сериализовано с обрезкой. Сузьте выражение: верните нужные поля, а не узел целиком.',
+    });
+  }
 
   server.registerTool(
     'browser_style',

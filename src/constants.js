@@ -75,6 +75,20 @@ export const FIGMA = {
   editor: (process.env.FIGMA_EDITOR || 'auto').toLowerCase(),
   editorIdleMs: Number(process.env.FIGMA_EDITOR_IDLE_MS || 10 * 60 * 1000),
   /*
+   * Простой, после которого закрывается вкладка с "горячим" файлом: его открытие стоило дорого
+   * (тяжёлый файл - минуты) или к нему обращались не раз. Вкладка Figma держит 1-1,7 ГБ, и
+   * при нехватке памяти стенд закрывает её по обычному FIGMA_EDITOR_IDLE_MS.
+   */
+  editorKeepMs: Number(process.env.FIGMA_EDITOR_KEEP_MS || 30 * 60 * 1000),
+  /*
+   * Постоянный профиль браузера редактора в state/figma/editor-profile: HTTP-кэш, Cache Storage
+   * и IndexedDB Figma переживают закрытие вкладки и пересоздание контейнера. off - контекст в
+   * памяти, как было: всё качается заново при каждом открытии.
+   */
+  editorProfile: !['0', 'off', 'false', 'no'].includes(String(process.env.FIGMA_EDITOR_PROFILE || 'on').trim().toLowerCase()),
+  /** Потолок HTTP-кэша профиля редактора, МБ. Cache Storage и IndexedDB сюда не входят. */
+  editorCacheMb: Number(process.env.FIGMA_EDITOR_CACHE_MB || 1024),
+  /*
    * Потолок одной операции в редакторе и длина очереди к нему.
    *
    * Без них зависший вызов Plugin API держал очередь бесконечно: шесть параллельных запросов

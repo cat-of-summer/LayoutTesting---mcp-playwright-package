@@ -160,20 +160,23 @@ export function resetGpuState() {
  *
  * baseArgs - аргументы обычного запуска, к ним добавляются флаги видеокарты. Откат после
  * неудачной проверки запоминается, и дальше браузер с gpu: true сразу запускается обычным.
+ *
+ * start - чем запускать: по умолчанию engine.launch, для редактора Figma - launchPersistentContext
+ * с профилем на диске. Проба и откат те же: у BrowserContext есть и newPage, и close.
  */
-export async function launchWithGpu(engine, baseArgs, { plan = gpuPlan(), probe = probeRenderer } = {}) {
+export async function launchWithGpu(engine, baseArgs, { plan = gpuPlan(), probe = probeRenderer, start = (opts) => engine.launch(opts) } = {}) {
   if (!plan.use) {
     state = { status: 'off', reason: plan.reason };
-    return engine.launch({ args: baseArgs });
+    return start({ args: baseArgs });
   }
-  if (state?.status === 'fallback') return engine.launch({ args: baseArgs });
+  if (state?.status === 'fallback') return start({ args: baseArgs });
 
   const args = [...baseArgs, ...plan.args];
   const env = Object.keys(plan.env).length ? { ...process.env, ...plan.env } : undefined;
   const checked = state?.status === 'active';
   let browser;
   try {
-    browser = await engine.launch({ args, ...(env ? { env } : {}) });
+    browser = await start({ args, ...(env ? { env } : {}) });
     if (checked) return browser;
     const renderer = await probe(browser);
     const verdict = rendererVerdict(renderer, plan.mode);
@@ -193,5 +196,5 @@ export async function launchWithGpu(engine, baseArgs, { plan = gpuPlan(), probe 
     state = { status: 'fallback', reason: `запуск с видеокартой упал: ${String(err?.message || err).split('\n')[0]}`, checkedAt: new Date().toISOString() };
   }
   await browser?.close().catch(() => {});
-  return engine.launch({ args: baseArgs });
+  return start({ args: baseArgs });
 }

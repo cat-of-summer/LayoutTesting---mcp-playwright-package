@@ -37,6 +37,8 @@ import { hoverStyleDiff } from '../checks/interaction.js';
 import { groupRefs, parseFigmaRef, refOf } from '../figma/url.js';
 import { diffSnapshots, fetchVersions, parseMoment, pickVersions, snapshotAt } from '../figma/history.js';
 import { loadProject, projectSummary } from '../figma/project.js';
+import { expandRefs, findRoute, frameForPage, isNodeRef, parseRoute, readRoutes, saveRoute } from '../figma/routes.js';
+import { compareCopies, copiesInHits, copiesNote, COPIES_HINT } from '../figma/duplicates.js';
 import { browserChrome } from '../figma/analyze/common.js';
 import { round } from '../figma/css.js';
 import { inferStructure } from '../figma/analyze/structure.js';
@@ -56,6 +58,7 @@ import {
 } from '../figma/analyze/comments.js';
 import { blockingOf, describeBehavior, uiKitTarget } from '../figma/analyze/behavior.js';
 import { compactCompare, compareWithDesign, compareWithImage, probePage, scrollbarGutter } from '../figma/compare.js';
+import { runTypeface } from '../figma/typeface.js';
 import { compareMotion, motionTracks } from '../figma/motion.js';
 import { capturePage, captureProto } from '../figma/motion-capture.js';
 import { artifactRef, newRunId, runDir } from '../artifacts.js';
@@ -566,8 +569,66 @@ const withProject = async (project) => (project && (project.url || project.css |
  * готовность догоняет недостающую посекционную сверку сама, а не советует её.
  */
 export async function runFigmaCompare({ compact = false, mode, ...args }) {
-  const result = await compareFull({ ...args, mode: mode ?? (compact ? 'semantic' : 'both') });
-  return compact && result.ref ? compactCompare(result, sectionDigest(result)) : result;
+  /* Начертание одного текстового узла: своя ветка, кадр и снимок ей не нужны. */
+  if (mode === 'typeface') return runTypeface(args);
+  /* Без figma кадр берётся из карты страниц; с image и без карты - сверка по картинке, как раньше. */
+  const { figma, route } = await pageFrame(args).catch((err) => (args.image && !args.figma ? { figma: undefined, route: null } : Promise.reject(err)));
+  const result = await compareFull({ ...args, figma, mode: mode ?? (compact ? 'semantic' : 'both') });
+  const out = compact && result.ref ? compactCompare(result, sectionDigest(result)) : result;
+  return route ? { ...out, route } : out;
+}
+
+/**
+ * Кадр для сверки страницы: figma как есть, если это ссылка на узел, иначе из карты страниц
+ * (routes.js) по адресу. Ширина окна открытой сессии выбирает кадр, когда роль не названа.
+ */
+async function pageFrame({ figma, sessionId, url }) {
+  if (figma && isNodeRef(figma)) return { figma, route: null };
+  let width = null;
+  let address = url;
+  if (sessionId) {
+    const { session } = await sessionAt(sessionId);
+    width = session.page.viewportSize()?.width ?? null;
+    address ||= session.page.url();
+  }
+  return frameForPage({ figma, url: address, width });
+}
+
+/** Файл и узлы для записи карты страниц: один файл, проверенный путь. */
+function routeTarget(figma, route) {
+  parseRoute(route);
+  const groups = groupRefs(figma);
+  if (groups.length !== 1) throw new Error('route записывает кадры одного файла: передайте ссылки одного файла.');
+  return groups[0];
+}
+
+/** Записать снятые кадры страницы в карту и сказать, как перенести её в проект. */
+async function recordRoute(group, route, result) {
+  const frames = (result.files || [])
+    .filter((file) => file.fileKey === group.fileKey)
+    .flatMap((file) => file.frames || [])
+    .map((frame) => ({ id: parseFigmaRef(frame.ref).nodeId, width: Number(String(frame.size || '').split('x')[0]), name: frame.name }))
+    .filter((frame) => group.nodeIds.includes(frame.id));
+  if (!frames.length) throw new Error('route: ни один кадр не снялся, записывать нечего.');
+  const { saved, routes } = await saveRoute(group.fileKey, route, frames);
+  return {
+    saved,
+    total: routes.length,
+    note: t({
+      ru: 'Теперь figma_compare, figma_spacing, figma_breakpoints и page_ready берут кадр по url. Карта живёт в томе стенда; копию для проекта отдаёт figma_status с figma.',
+      en: 'figma_compare, figma_spacing, figma_breakpoints and page_ready now take the frame by url. The map lives in the stand volume; figma_status with figma returns a copy for the project.',
+    }),
+  };
+}
+
+/** Пометка о копиях снятых кадров по индексу файла: без запросов. */
+async function syncCopies(result) {
+  const list = [];
+  for (const file of result.files || []) {
+    const ids = (file.frames || []).map((frame) => parseFigmaRef(frame.ref).nodeId).filter(Boolean);
+    if (ids.length) list.push(...((await copiesNote(file.fileKey, ids)).copies || []));
+  }
+  return list.length ? { copies: list.slice(0, 20), copiesNote: COPIES_HINT } : {};
 }
 
 async function compareFull({ figma, sessionId, url, selector, mode, sections = false, tolerance, threshold, limit, image }) {
@@ -675,6 +736,14 @@ async function compareImageOnly({ image, sessionId, url, selector, threshold, sn
     const navigation = await gotoAndSettle(session, url);
     return { ...(await run(session.page)), navigation };
   });
+}
+
+/** Копии кадра на других страницах и их разница - figma_variants с copies: true (duplicates.js). */
+async function runFigmaCopies({ figma, limit }) {
+  if (!figma) throw new Error('copies: нужен figma - кадр, копии которого искать.');
+  const client = getRestClient();
+  const { snapshot, node, fileKey } = await ensureNode(figma, { client, editor: editorChannel });
+  return compareCopies({ fileKey, nodeId: node.id, snapshot, limit: limit ?? 10 }, { editor: editorChannel, buildExpression, client });
 }
 
 /**
@@ -932,7 +1001,18 @@ export async function runFigmaFind({ figma, query, deep = false, limit = 30 }) {
       ? { order: 'сначала определения (набор, вариант, компонент), затем экземпляры, свёрнутые по главному компоненту, затем остальное' }
       : {}),
     ...(fallback ? { editorFallback: fallback } : {}),
+    ...findCopies(results, fileKey),
     ...(roots !== null ? { note: await findNote(fileKey, { found: results.length > 0, editorFailed: Boolean(fallback), client }) } : {}),
+  };
+}
+
+/** Одно и то же совпадение в копиях кадра на разных страницах - пометкой, а не тремя находками. */
+function findCopies(results, fileKey) {
+  const groups = copiesInHits(results);
+  if (!groups.length) return {};
+  return {
+    copies: groups.slice(0, 10).map((group) => ({ ...group, frames: group.frames.map((id) => refOf(fileKey, id)) })),
+    copiesNote: `Найденное лежит в копиях одного кадра на разных страницах. ${COPIES_HINT}`,
   };
 }
 
@@ -1296,6 +1376,14 @@ export function register(mcp) {
           },
           cache: await cacheOf(fileKey),
         };
+        const routes = await readRoutes(fileKey);
+        if (routes.length) {
+          file.routes = routes;
+          file.routesNote = t({
+            ru: 'Карта страниц файла, копия для проекта: сохраните routes в проект (например, figma-routes.json). На новом стенде - figma_sync(figma: frames[].ref, route) по каждой записи.',
+            en: 'The page map of the file, a copy for the project: save routes into the project (for example figma-routes.json). On a new stand run figma_sync(figma: frames[].ref, route) for each entry.',
+          });
+        }
         const advice = await channelAdvice(fileKey);
         if (advice) file.advice = advice;
       }
@@ -1330,6 +1418,10 @@ export function register(mcp) {
         css: z.boolean().optional().describe(d('Добавить CSS, который считает сама Figma. Только канал редактора, около 13 мс на узел')),
         page: z.string().optional().describe(d('Ссылка без node-id: кадры одной страницы по имени или id')),
         offset: z.number().optional().describe(d('С page: с какого кадра продолжить')),
+        route: z
+          .string()
+          .optional()
+          .describe(d('Путь страницы сайта (/branches/*): записать кадры как её макет; файл без node-id - удалить запись')),
         duplicate: z
           .string()
           .optional()
@@ -1338,11 +1430,19 @@ export function register(mcp) {
           ),
       },
     },
-    async ({ figma, refresh = false, channel = 'auto', css = false, page, offset = 0, duplicate }) => {
+    async ({ figma, refresh = false, channel = 'auto', css = false, page, offset = 0, duplicate, route }) => {
+      /* Карта страниц проверяется до снятия: опечатка в route не должна стоить снятия файла. */
+      const routeGroup = route === undefined ? null : routeTarget(figma, route);
+      if (routeGroup && !routeGroup.nodeIds.length) {
+        const { removed, routes } = await saveRoute(routeGroup.fileKey, route, []);
+        return json({ route: { removed, left: routes.length } });
+      }
       const client = getRestClient();
       const copies = duplicate === undefined ? null : await duplicateFiles(figma, duplicate);
       const result = await syncFigma(figma, { refresh, client, editor: editorChannel, channel, css, page, offset });
       rememberScreens(result);
+      const routeOut = routeGroup ? await recordRoute(routeGroup, route, result) : null;
+      const copiesOut = await syncCopies(result);
       /*
        * Указатель на регламент стоит именно здесь, а не в каждом figma_*.
        *
@@ -1354,6 +1454,8 @@ export function register(mcp) {
       return json({
         ...result,
         ...(copies ? { duplicated: copies } : {}),
+        ...(routeOut ? { route: routeOut } : {}),
+        ...copiesOut,
         ...suggestWidths(result),
         budget: (await client.budget()).tiers,
         ...(await restBudgetNote(client, result.requests)),
@@ -1406,6 +1508,7 @@ export function register(mcp) {
         mode,
         ...(requests ? { requests } : {}),
         comments: await commentsOf(fileKey, snapshot, node.id),
+        ...(await copiesNote(fileKey, [node.id])),
       };
       /* Обрезанный абзац выглядит законченным: сколько текстов ушло с многоточием, говорим прямо. */
       const clippedNote = (stats) =>
@@ -1681,14 +1784,17 @@ export function register(mcp) {
         en: 'Matches frames of one screen at different widths by content rather than position: what is the same element, what changed (sizes, spacing, layout direction), what disappeared, what replaced it and where the reading order diverges. Linearly changing values come back as a ready clamp().',
       }),
       inputSchema: {
-        figma: z.array(z.string()).min(2).describe(d('Кадры одного экрана разной ширины: десктоп, планшет, мобильная')),
+        figma: z.array(z.string()).min(1).describe(d('Кадры одного экрана разной ширины: десктоп, планшет, мобильная; или адрес страницы из карты')),
         limit: z.number().optional().describe(d('Сколько строк или записей показать')),
       },
     },
     async ({ figma, limit }) => {
       const client = getRestClient();
-      const { frames, requests } = await loadFrames(figma, client);
+      const { refs, routes } = await expandRefs(figma);
+      if (refs.length < 2) throw new Error('Нужны хотя бы два кадра одного экрана разной ширины.');
+      const { frames, requests } = await loadFrames(refs, client);
       return json({
+        ...(routes ? { routes, frames: refs } : {}),
         ...(requests.tier1 || requests.tier2 || requests.tier3 ? { requests } : {}),
         ...compareBreakpoints(frames, { limit: limit ?? 40 }),
       });
@@ -1704,7 +1810,7 @@ export function register(mcp) {
         en: 'Intervals between neighbours: in the design, on the page and which property sets them (gap, padding). For a growing shift and stepDrift from figma_compare; nodes without text — via pairs.',
       }),
       inputSchema: {
-        figma: z.string().describe(d('Узел-контейнер: ссылка figma.com или запись ключ:id')),
+        figma: z.string().optional().describe(d('Узел-контейнер: ссылка figma.com или ключ:id; без него или ролью (mobile) - кадр из карты страниц по url')),
         sessionId: z.string().optional().describe(d('Сессия с открытой страницей: сравнение идёт по ней')),
         url: z.string().optional().describe(d('Адрес страницы: без sessionId стенд откроет её сам шириной кадра, с sessionId перейдёт на неё в сессии')),
         selector: z.string().optional().describe(d('Блок на странице, которому соответствует кадр макета')),
@@ -1716,8 +1822,9 @@ export function register(mcp) {
         limit: z.number().optional().describe(d('Сколько строк или записей показать')),
       },
     },
-    async ({ figma, sessionId, url, selector, pairs, tolerance = 2, limit = 40 }) => {
+    async ({ figma: given, sessionId, url, selector, pairs, tolerance = 2, limit = 40 }) => {
       const client = getRestClient();
+      const { figma, route } = await pageFrame({ figma: given, sessionId, url });
       const { snapshot, node, fileKey } = await ensureNode(figma, { client, editor: editorChannel });
       const run = async (page) => {
         const probed = await page.evaluate(probePage, selector ?? null);
@@ -1727,6 +1834,7 @@ export function register(mcp) {
         const align = alignHints(snapshot, node.id);
         const out = {
           node: refOf(fileKey, node.id),
+          ...(route ? { route } : {}),
           ...(align.length ? { alignHints: align } : {}),
           measured: spacing.rows.length,
           off: spacing.off.length,
@@ -1765,14 +1873,14 @@ export function register(mcp) {
         en: 'Compares a page against a design frame: texts are matched by content, and each one shows its offset, size and typography differences — with a selector and a node id. The pixel diff comes as a second layer, a difference map. Separately lists what the page lacks and what the design lacks.',
       }),
       inputSchema: {
-        figma: z.string().describe(d('Узел: ссылка figma.com или запись ключ:id')),
+        figma: z.string().optional().describe(d('Кадр: ссылка figma.com или ключ:id; без него или ролью (mobile) - из карты страниц по url')),
         sessionId: z.string().optional().describe(d('Сессия с открытой страницей: сравнение идёт по ней')),
         url: z.string().optional().describe(d('Адрес страницы: без sessionId стенд откроет её сам шириной кадра, с sessionId перейдёт на неё в сессии')),
         selector: z.string().optional().describe(d('Блок на странице, которому соответствует кадр макета')),
         mode: z
-          .enum(['both', 'semantic', 'pixel'])
+          .enum(['both', 'semantic', 'pixel', 'typeface'])
           .optional()
-          .describe(d('both (по умолчанию) — и смысловое, и попиксельное; semantic — только смысловое; pixel — только попиксельное')),
+          .describe(d('both (по умолчанию) — и смысловое, и попиксельное; semantic — только смысловое; pixel — только попиксельное; typeface — начертание текстового узла против элемента: рядом, наложением и в числах')),
         sections: z.boolean().optional().describe(d('Попиксельно по каждой секции кадра с поправкой на сдвиг её текстов')),
         compact: z
           .boolean()
@@ -1789,7 +1897,13 @@ export function register(mcp) {
           ),
       },
     },
-    async (args) => json(await runFigmaCompare(args)),
+    async (args) => {
+      const result = await runFigmaCompare(args);
+      if (args.mode !== 'typeface') return json(result);
+      /* Картинка начертания - узкая полоса текста: в ответ целиком, чтобы смотреть сразу. */
+      const img = await inlineImage(result.image.path, 1200);
+      return { content: [...json(result).content, { type: 'image', data: img.data, mimeType: img.mimeType }] };
+    },
   );
 
   server.registerTool(
@@ -2121,10 +2235,11 @@ export function register(mcp) {
         to: z.string().optional().describe(d('Целевой вариант или ссылка на любой узел. По умолчанию — состояние рядом с исходным, Hover первым')),
         sessionId: z.string().optional().describe(d('Сессия с открытой страницей: сверить ховер элемента с разницей вариантов')),
         selector: z.string().optional().describe(d('Элемент страницы, на который наводить')),
+        copies: z.boolean().optional().describe(d('Копии кадра на других страницах: разница и какая основная')),
         limit: z.number().optional().describe(d('Сколько строк или записей показать')),
       },
     },
-    async (args) => json(await runFigmaVariants(args)),
+    async (args) => json(args.copies ? await runFigmaCopies(args) : await runFigmaVariants(args)),
   );
 
   /*
@@ -2161,10 +2276,13 @@ export function register(mcp) {
         checklist: z.string().optional().describe(d('Текст микро-ТЗ страницы: каждый незакрытый пункт "- [ ]" становится блокером')),
       },
     },
-    async ({ url, sessionId, frames = [], widths, states, maxAgeMin, run, waivers, checklist }) => {
+    async ({ url, sessionId, frames: given = [], widths, states, maxAgeMin, run, waivers, checklist }) => {
       const target = url || (sessionId ? sessionAt(sessionId).then(({ session }) => session.page.url()) : null);
       const address = await target;
       if (!address || /^about:/.test(address)) throw new Error('Нужен url страницы или sessionId сессии, в которой она открыта.');
+      /* Кадры не переданы - из карты страниц; нет записи - готовность без сверки с макетом, как раньше. */
+      const mapped = given.length ? null : await findRoute(address).catch(() => null);
+      const frames = mapped ? mapped.frames.map((frame) => frame.ref) : given;
       const client = getRestClient();
       const deps = {
         frameInfo: async (figma) => {
@@ -2187,7 +2305,7 @@ export function register(mcp) {
       const result = await withSession({ viewport: `${width}x900`, animations: 'allow' }, (session) =>
         pageReady(session, { url: address, frames, widths, states, maxAgeMin, run, waivers, checklist }, deps),
       );
-      return json(result);
+      return json(mapped ? { ...result, framesFrom: { route: mapped.route, frames } } : result);
     },
   );
 

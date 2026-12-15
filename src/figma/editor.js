@@ -28,8 +28,9 @@
  * снова показывал ready — агент повторял тот же вызов, не видя причины.
  */
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
-import { FIGMA } from '../constants.js';
+import { DIRS, FIGMA } from '../constants.js';
 import { artifactRef, newRunId, runDir } from '../artifacts.js';
 import { closeSession, createSession } from '../browser/pool.js';
 import { exportState, statePath } from '../browser/storage.js';
@@ -85,6 +86,39 @@ async function stateExists() {
   } catch {
     return false;
   }
+}
+
+/*
+ * Постоянный профиль браузера редактора: кэш приложения Figma и данные файлов на диске, в томе
+ * state/. Без него каждое открытие после закрытия вкладки и после пересоздания контейнера
+ * качало всё заново - тяжёлый файл открывался 2-3 минуты каждый раз.
+ */
+export const editorProfileDir = () => path.join(DIRS.state, 'figma', 'editor-profile');
+/** Отметка в профиле: файл входа с этим mtime уже влит в куки профиля. */
+const SEEDED = 'lt-login.json';
+/** Чем открыт браузер редактора: постоянный профиль или контекст в памяти и почему. */
+let profileInfo = null;
+
+/**
+ * Файл "горячий" - вкладку с ним держать дольше: открытие стоило не меньше этого или к файлу
+ * обратились не раз. Лёгкий файл, снятый одним вызовом, дешевле открыть снова.
+ */
+const HOT_OPEN_MS = 30 * 1000;
+/** Меньше свободной памяти - горячая вкладка закрывается по обычному простою. */
+const KEEP_MIN_FREE_MB = 2048;
+
+/**
+ * Сколько держать вкладку после последнего обращения. Чистая функция: проверяется без браузера.
+ * 0 - не закрывать по простою вовсе (FIGMA_EDITOR_IDLE_MS=0).
+ */
+export function editorIdleFor({ openMs = 0, uses = 0, freeMb = Infinity } = {}, cfg = FIGMA) {
+  const base = cfg.editorIdleMs;
+  if (!base) return 0;
+  const keep = cfg.editorKeepMs || 0;
+  if (keep <= base) return base;
+  if (openMs < HOT_OPEN_MS && uses < 2) return base;
+  if (freeMb < KEEP_MIN_FREE_MB) return base;
+  return keep;
 }
 
 let current = null;
@@ -211,14 +245,47 @@ function exclusive(fn) {
   return job;
 }
 
+/** Как используется открытый файл: по этому решается, сколько держать вкладку. */
+function tabUse() {
+  const open = Boolean(current?.fileKey);
+  return { openMs: open ? current.openMs || 0 : 0, uses: open ? current.uses || 0 : 0, freeMb: Math.round(os.freemem() / 1048576) };
+}
+
+/** Сколько осталось до закрытия по простою; Infinity - простой не закрывает. */
+function idleLeft() {
+  if (!current) return 0;
+  const ms = editorIdleFor(tabUse());
+  return ms ? (current.lastUseMs ?? 0) + ms - Date.now() : Infinity;
+}
+
+/** Обращение к вкладке: отсчёт простоя - с этого момента. */
+function touch() {
+  if (current) current.lastUseMs = Date.now();
+}
+
+/*
+ * Таймер срабатывает через обычный простой и решает заново: вкладку с горячим файлом он
+ * откладывает, пока не выйдет FIGMA_EDITOR_KEEP_MS или не кончится память. Закрытие идёт в
+ * очереди и проверяет простой ещё раз: операция, вставшая в очередь до него, продлевает жизнь.
+ */
 function scheduleIdle() {
+  touch();
+  armIdle(FIGMA.editorIdleMs);
+}
+
+function armIdle(ms) {
   clearTimeout(idleTimer);
-  if (!FIGMA.editorIdleMs) return;
+  if (!FIGMA.editorIdleMs || !current) return;
   idleTimer = setTimeout(() => {
     /* Пока человек проходит проверку во вкладке, закрыть её значит оборвать его на полуслове. */
-    if (handoffOpen(HANDOFF)) return scheduleIdle();
-    exclusive(() => closeEditor('idle')).catch(() => {});
-  }, FIGMA.editorIdleMs);
+    if (handoffOpen(HANDOFF)) return armIdle(FIGMA.editorIdleMs);
+    const left = idleLeft();
+    if (left > 1000) return armIdle(Math.min(left, FIGMA.editorIdleMs));
+    exclusive(async () => {
+      if (idleLeft() > 1000) return armIdle(Math.min(idleLeft(), FIGMA.editorIdleMs));
+      return closeEditor('idle');
+    }).catch(() => {});
+  }, ms);
   idleTimer.unref?.();
 }
 
@@ -234,6 +301,67 @@ async function closeEditor(reason = 'closed') {
   return true;
 }
 
+/**
+ * Вход из файла browser_storage - в куки постоянного профиля. Только когда файл новее того, что
+ * уже влито: иначе старые куки из файла перебили бы свежие, которые Figma обновила в профиле.
+ * Первый запуск после перехода на профиль вливает вход в любом случае.
+ */
+export async function seedProfileLogin(context, dir, file = statePath(editorStateName())) {
+  const stat = await fs.stat(file).catch(() => null);
+  if (!stat) return false;
+  const seeded = JSON.parse(await fs.readFile(path.join(dir, SEEDED), 'utf8').catch(() => '{}'));
+  if (Number(seeded.mtimeMs) >= stat.mtimeMs) return false;
+  const state = JSON.parse(await fs.readFile(file, 'utf8'));
+  if (state.cookies?.length) await context.addCookies(state.cookies);
+  await markSeeded(dir, file, stat.mtimeMs);
+  return true;
+}
+
+async function markSeeded(dir = current?.session?.persistent, file = statePath(editorStateName()), mtimeMs = null) {
+  if (!dir) return;
+  const value = mtimeMs ?? (await fs.stat(file).catch(() => null))?.mtimeMs;
+  if (value) await fs.writeFile(path.join(dir, SEEDED), JSON.stringify({ mtimeMs: value }), 'utf8').catch(() => {});
+}
+
+/** Сохранить вход в файл и отметить, что профиль его уже знает. */
+async function saveLogin() {
+  await exportState(current.session, editorStateName());
+  await markSeeded();
+}
+
+/** Выход: куки профиля удаляются вместе с файлом входа, кэш остаётся. */
+async function forgetProfileLogin() {
+  const dir = editorProfileDir();
+  await Promise.all(
+    ['Default/Cookies', 'Default/Cookies-journal', 'Default/Network/Cookies', 'Default/Network/Cookies-journal', SEEDED].map((rel) =>
+      fs.rm(path.join(dir, rel), { force: true }),
+    ),
+  );
+}
+
+async function openEditorSession(profile) {
+  if (FIGMA.editorProfile) {
+    const dir = editorProfileDir();
+    let session = null;
+    try {
+      /* --disk-cache-size: HTTP-кэш не растёт сверх FIGMA_EDITOR_CACHE_MB. */
+      const args = FIGMA.editorCacheMb > 0 ? [`--disk-cache-size=${Math.round(FIGMA.editorCacheMb * 1048576)}`] : [];
+      session = await createSession(profile, { owned: 'internal', persistent: { dir, args } });
+      await seedProfileLogin(session.context, dir).catch(() => {});
+      profileInfo = { persistent: true, dir: path.relative(DIRS.root, dir).split(path.sep).join('/') };
+      return session;
+    } catch (err) {
+      if (session) await closeSession(session.id).catch(() => {});
+      /* Профиль занят или повреждён - работаем как раньше, без кэша на диске, но работаем. */
+      profileInfo = { persistent: false, reason: redact(`постоянный профиль не открылся: ${String(err?.message || err).split('\n')[0]}`) };
+    }
+  } else {
+    profileInfo = { persistent: false, reason: 'FIGMA_EDITOR_PROFILE=off' };
+  }
+  if (await stateExists()) profile.storageState = editorStateName();
+  return createSession(profile, { owned: 'internal' });
+}
+
 async function ensureSession() {
   if (current && !current.session.page.isClosed()) return current;
   /*
@@ -245,8 +373,7 @@ async function ensureSession() {
    * Layers канала ui на этой ширине видны.
    */
   const profile = { browser: 'chromium', viewport: '1280x800', gpu: true, userAgent: DESKTOP_UA, extraHTTPHeaders: HEADERS };
-  if (await stateExists()) profile.storageState = editorStateName();
-  current = { session: await createSession(profile, { owned: 'internal' }), fileKey: null, awaitingOtp: false };
+  current = { session: await openEditorSession(profile), fileKey: null, awaitingOtp: false, uses: 0, openMs: 0, lastUseMs: Date.now() };
   return current;
 }
 
@@ -360,8 +487,24 @@ export async function editorStatus() {
     ...status,
     open: Boolean(current),
     ...(current?.fileKey ? { file: current.fileKey } : {}),
+    ...(current ? { tab: tabStatus() } : {}),
+    ...(profileInfo ? { profile: profileInfo } : {}),
     ...(files.size ? { files: Object.fromEntries(files) } : {}),
     ...(handoffStatus(HANDOFF) ? { handoff: handoffStatus(HANDOFF) } : {}),
+  };
+}
+
+/** Сколько вкладка ещё проживёт без обращений и почему столько. */
+function tabStatus() {
+  const use = tabUse();
+  const keepMs = editorIdleFor(use);
+  const left = idleLeft();
+  return {
+    uses: use.uses,
+    idleMs: Date.now() - (current.lastUseMs ?? Date.now()),
+    keepMs,
+    ...(Number.isFinite(left) ? { closesAt: new Date(Date.now() + Math.max(0, left)).toISOString() } : {}),
+    ...(keepMs > FIGMA.editorIdleMs ? { hot: true } : {}),
   };
 }
 
@@ -393,7 +536,7 @@ async function loginOutcome(page, timeout = 45_000) {
 
 async function finishLogin() {
   current.awaitingOtp = false;
-  await exportState(current.session, editorStateName());
+  await saveLogin();
   setStatus('ready');
   closeHandoff(HANDOFF, 'done');
 }
@@ -426,7 +569,7 @@ function offerHandoff(page, reason) {
     onDone: async () => {
       if (current !== session) return;
       current.awaitingOtp = false;
-      await exportState(current.session, editorStateName());
+      await saveLogin();
       setStatus('ready');
       scheduleIdle();
     },
@@ -573,6 +716,27 @@ const LOAD_GIVEUP_CALLS = 3;
  * Что видно во вкладке, когда файл не открылся: без этого диагноз сводился к "timeout", и было
  * не понять, застряли на входе, на загрузке или на заглушке Figma. Скриншот - в артефакты.
  */
+/** Адрес без запроса и якоря: в query у Figma бывают токены, а для диагноза хватает пути. */
+export function shortUrl(value) {
+  try {
+    const url = new URL(value);
+    return `${url.protocol}//${url.host}${url.pathname}`.slice(0, 120);
+  } catch {
+    return String(value).slice(0, 120);
+  }
+}
+
+/** Отказавшие запросы вкладки: адрес и причина, повторы схлопнуты в счётчик. */
+export function failedRequests(network, limit = 8) {
+  const byKey = new Map();
+  for (const item of network || []) {
+    if (!item.failure) continue;
+    const key = `${item.failure} ${shortUrl(item.url)}`;
+    byKey.set(key, (byKey.get(key) || 0) + 1);
+  }
+  return [...byKey].slice(-limit).map(([key, n]) => (n > 1 ? `${key} x${n}` : key));
+}
+
 export async function diagnose(page, target, session = current?.session) {
   const diag = { at: new Date().toISOString() };
   try {
@@ -612,11 +776,18 @@ export async function diagnose(page, target, session = current?.session) {
   }
   const logs = session?.logs;
   if (logs) {
+    /* У "Failed to load resource" адрес - только в location консоли: без него было не понять,
+       какой запрос отказал. */
     const errors = [
       ...logs.errors.slice(-5).map((item) => item.message),
-      ...logs.console.filter((item) => item.type === 'error').slice(-5).map((item) => item.text),
+      ...logs.console
+        .filter((item) => item.type === 'error')
+        .slice(-5)
+        .map((item) => (item.location?.url && !String(item.text).includes(item.location.url) ? `${item.text} (${shortUrl(item.location.url)})` : item.text)),
     ].map((text) => redact(String(text).slice(0, 200)));
     if (errors.length) diag.errors = errors;
+    const failed = failedRequests(logs.network);
+    if (failed.length) diag.failedRequests = failed;
   }
   try {
     const file = path.join(await runDir(newRunId('figma-editor')), `editor-${target}.png`);
@@ -639,6 +810,7 @@ export function diagText(diag) {
   if (!diag.webgl && diag.webgl !== undefined) parts.push('WebGL недоступен');
   if (diag.heapMb) parts.push(`куча JS ${diag.heapMb} МБ`);
   if (diag.errors?.length) parts.push(`ошибки консоли: ${diag.errors.slice(-3).join(' | ')}`);
+  if (diag.failedRequests?.length) parts.push(`отказавшие запросы: ${diag.failedRequests.slice(-3).join(' | ')}`);
   if (diag.screenshot) parts.push(`скриншот вкладки: ${diag.screenshot}`);
   return parts.length ? `Вкладка: ${parts.join('; ')}.` : '';
 }
@@ -722,6 +894,8 @@ async function openFile(fileKey, { deadline = Date.now() + FIGMA.editorOpenMs } 
     current.loading = null;
     if (outcome === 'ready') {
       current.fileKey = target;
+      current.openMs = openMs;
+      current.uses = 0;
       setStatus('ready');
       setFile(fileKey, 'ready');
       files.get(fileKey).openMs = openMs;
@@ -1071,8 +1245,11 @@ async function inFile(fileKey, fn, arg) {
   /* Срок считается от вызова, а не от выхода из очереди: иначе стоящий за чужой загрузкой
      ждал бы её до конца, а потом ещё свой полный срок - дольше таймаута клиента. */
   const deadline = Date.now() + FIGMA.editorOpenMs;
+  /* Отметка до очереди: закрытие по простою, вставшее в очередь раньше, увидит, что вкладка нужна. */
+  touch();
   return admitted(async () => {
     const page = await openFile(fileKey, { deadline });
+    current.uses = (current.uses || 0) + 1;
     scheduleIdle();
     try {
       /* Строка - готовое выражение (figma_script): CDP выполняет его в обход CSP страницы. */
@@ -1441,6 +1618,8 @@ export function editorLogout() {
     closeHandoff(HANDOFF, 'closed');
     await closeEditor('closed');
     if (!FIGMA.storageState) await fs.rm(statePath(editorStateName()), { force: true });
+    /* Вход живёт и в куках профиля: без этого выход ничего бы не менял. */
+    await forgetProfileLogin();
     setStatus('idle');
     return editorStatus();
   });

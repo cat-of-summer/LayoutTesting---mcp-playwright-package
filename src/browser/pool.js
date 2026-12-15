@@ -1,5 +1,8 @@
 import { chromium, firefox, webkit } from 'playwright';
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { CONFIG, FIGMA } from '../config.js';
 import { contextOptions, hostResolverRules, normalizeProfile, profileKey } from './profile.js';
 import { applyProfileToPage, applyThrottle, stabilize } from './stabilize.js';
@@ -82,17 +85,7 @@ export async function getBrowser(name = 'chromium', hostMap = null, { gpu = fals
   const existing = browsers.get(key);
   if (existing && existing.isConnected()) return existing;
 
-  const args = name === 'chromium'
-    ? [
-        // Контейнер работает от root, а под root Chromium без этого не стартует.
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        // Сглаживание шрифтов иначе пляшет между прогонами и ломает pixel-diff.
-        '--font-render-hinting=none',
-        '--disable-lcd-text',
-        ...(resolverRules ? [resolverRules] : []),
-      ]
-    : [];
+  const args = name === 'chromium' ? chromiumArgs(resolverRules) : [];
   /* С gpu запуск проверяет рендерер и сам откатывается на обычный, если видеокарты нет:
      сессия при этом открывается, а причина видна в stand_info. */
   const browser = gpu ? await launchWithGpu(engine, args) : await engine.launch({ args });
@@ -110,6 +103,84 @@ export async function getBrowser(name = 'chromium', hostMap = null, { gpu = fals
     }
   });
   return browser;
+}
+
+function chromiumArgs(resolverRules = null) {
+  return [
+    // Контейнер работает от root, а под root Chromium без этого не стартует.
+    '--no-sandbox',
+    '--disable-setuid-sandbox',
+    // Сглаживание шрифтов иначе пляшет между прогонами и ломает pixel-diff.
+    '--font-render-hinting=none',
+    '--disable-lcd-text',
+    ...(resolverRules ? [resolverRules] : []),
+  ];
+}
+
+/*
+ * Постоянный профиль chromium: каталог на диске с HTTP-кэшем, Cache Storage, IndexedDB и куками.
+ *
+ * Обычная сессия - контекст browser.newContext(), то есть инкогнито: кэш у него только в памяти
+ * и умирает вместе с контекстом. Редактору Figma это стоило минут: после закрытия вкладки и
+ * после пересоздания контейнера приложение (JS, wasm, шрифты) качалось заново. Постоянный
+ * профиль - это launchPersistentContext, у него свой процесс браузера, и закрытие контекста
+ * закрывает и процесс.
+ */
+
+/** Каталоги профилей, открытые сессиями этого процесса: chromium держит профиль один. */
+const profilesInUse = new Set();
+
+/** Жив ли процесс chromium с этим pid: после перезапуска контейнера pid занят кем угодно. */
+async function chromiumAlive(pid) {
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    if (err.code !== 'EPERM') return false;
+  }
+  const cmdline = await fs.readFile(`/proc/${pid}/cmdline`, 'utf8').catch(() => null);
+  return cmdline === null ? true : /chrom/i.test(cmdline);
+}
+
+/**
+ * Снять замок профиля, оставшийся от мёртвого браузера.
+ *
+ * Chromium помечает занятый профиль ссылкой SingletonLock -> "<хост>-<pid>". После пересоздания
+ * контейнера хост другой, и chromium считает профиль занятым "на другом компьютере" - запуск
+ * падает. Живой браузер на этой же машине - честный отказ: значит, профиль держит другой процесс
+ * стенда (разовый lt в том же контейнере).
+ */
+export async function freeProfileLock(dir, { host = os.hostname(), alive = chromiumAlive } = {}) {
+  const lock = path.join(dir, 'SingletonLock');
+  let owner = null;
+  try {
+    owner = await fs.readlink(lock);
+  } catch (err) {
+    if (err.code === 'ENOENT') return { stale: false };
+  }
+  const match = /^(.*)-(\d+)$/.exec(owner || '');
+  if (match && match[1] === host && (await alive(Number(match[2])))) {
+    throw new Error(`профиль ${dir} занят живым процессом chromium ${match[2]}`);
+  }
+  await Promise.all(['SingletonLock', 'SingletonSocket', 'SingletonCookie'].map((name) => fs.rm(path.join(dir, name), { force: true })));
+  return { stale: true, owner };
+}
+
+/**
+ * Контекст с профилем на диске. Видеокарта - тем же launchWithGpu: проба рендерера и откат на
+ * SwiftShader не зависят от того, браузер это или постоянный контекст.
+ *
+ * storageState сюда не передаётся: launchPersistentContext его не принимает, вход в профиле
+ * живёт сам, а подложить куки из файла - дело вызывающего (src/figma/editor.js).
+ */
+async function launchPersistent(profile, { dir, args: extra = [] }) {
+  if (profile.browser !== 'chromium') throw new Error('Постоянный профиль стенд открывает только в chromium.');
+  if (profilesInUse.has(dir)) throw new Error(`профиль ${dir} уже открыт другой сессией`);
+  await fs.mkdir(dir, { recursive: true });
+  await freeProfileLock(dir);
+  const { storageState, ...opts } = contextOptions(profile);
+  const args = [...chromiumArgs(hostResolverRules(profile.hostMap)), ...extra];
+  const start = (launch) => chromium.launchPersistentContext(dir, { ...opts, ...launch });
+  return profile.gpu ? launchWithGpu(chromium, args, { start }) : start({ args });
 }
 
 async function newContext(browser, profile) {
@@ -467,15 +538,29 @@ function startSweeper() {
   sweeper.unref?.();
 }
 
-export async function createSession(profileInput = {}, { owned = null, keepAlive = false } = {}) {
+/**
+ * persistent: { dir, args } - контекст с профилем на диске (см. launchPersistent): кэш и куки
+ * переживают закрытие сессии и перезапуск стенда. Только для внутренних сессий.
+ */
+export async function createSession(profileInput = {}, { owned = null, keepAlive = false, persistent = null } = {}) {
   const displaced = await makeRoom();
   const profile = normalizeProfile(profileInput);
   const launch = { gpu: Boolean(profile.gpu) };
-  const browserKey = browserCacheKey(profile.browser, profile.hostMap, launch);
-  const browser = await getBrowser(profile.browser, profile.hostMap, launch);
-  const context = await newContext(browser, profile);
+  let browserKey;
+  let context;
+  if (persistent?.dir) {
+    context = await launchPersistent(profile, persistent);
+    browserKey = `persistent:${persistent.dir}`;
+    profilesInUse.add(persistent.dir);
+    context.on('close', () => profilesInUse.delete(persistent.dir));
+  } else {
+    browserKey = browserCacheKey(profile.browser, profile.hostMap, launch);
+    const browser = await getBrowser(profile.browser, profile.hostMap, launch);
+    context = await newContext(browser, profile);
+  }
   context.setDefaultTimeout(CONFIG.defaultTimeout);
-  const page = await context.newPage();
+  /* У постоянного контекста первая вкладка уже открыта: вторая была бы лишним рендерером. */
+  const page = (persistent?.dir && context.pages()[0]) || (await context.newPage());
   await applyProfileToPage(page, profile);
   await applyThrottle(page, profile).catch(() => {});
 
@@ -516,6 +601,8 @@ export async function createSession(profileInput = {}, { owned = null, keepAlive
     needsAuth,
     /** Простой не закрывает сессию, возраст ограничен LT_SESSION_KEEPALIVE_MAX_MS. */
     keepAlive: Boolean(keepAlive),
+    /** Каталог постоянного профиля, если сессия открыта с ним. */
+    persistent: persistent?.dir ?? null,
     /** Сессия MCP-транспорта, открывшая браузер: по ней выбирают жертву и разрешают "last". */
     client: owned ? null : currentClient(),
     /** Кого вытеснили ради этой сессии — browser_open скажет об этом в ответе. */
@@ -677,6 +764,7 @@ export function listSessions() {
       idleMs: Date.now() - s.lastUsedMs,
       ageMs: Date.now() - s.createdMs,
       keepAlive: s.keepAlive,
+      ...(s.persistent ? { persistent: true } : {}),
       expiresAt: expiresAt(s),
       ...(s.client && s.client === currentClient() ? { mine: true } : {}),
       owned: s.owned,

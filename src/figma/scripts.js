@@ -11,7 +11,7 @@
  *      Function, constructor, prototype, import();
  *   2. figma и все объекты Plugin API приходят через прокси: присваивания и удаления свойств
  *      бросают ошибку, у объектов Figma (узлы, переменные, стили, сам figma) разрешены только
- *      методы чтения (get*, find*, export*, load*, is*, has*), колбэки получают такие же прокси;
+ *      методы чтения (get*, find*, export*, load*, is*, has*, listAvailableFontsAsync), колбэки получают такие же прокси;
  *   3. страховка: на время скрипта подписка на изменения документа. Если документ всё же
  *      изменился, результат не отдаётся, изменения откатываются (triggerUndo), а ответ говорит об этом.
  *
@@ -66,7 +66,7 @@ const __targets = new WeakMap();
  * скрипта - данные агента, их можно править; узел, полученный через children, - нет.
  */
 const __api = new WeakSet();
-const __READ = /^(get|find|export|load|is|has|toString|toJSON|valueOf|next)/;
+const __READ = /^(get|find|export|load|is|has|listAvailableFonts|toString|toJSON|valueOf|next)/;
 /* Методы массива, которые отдают его же элементы: результат остаётся объектами Figma. */
 const __ELEMENTS = new Set(['filter', 'slice', 'find', 'findLast', 'at', 'concat', 'flat', 'reverse', 'sort', 'toSorted', 'toReversed', 'toSpliced', 'splice', 'values', 'entries', 'keys']);
 const __deny = (what) => { throw new Error('figma_script только читает макет: ' + what + ' изменил бы файл.'); };

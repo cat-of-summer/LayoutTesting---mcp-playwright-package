@@ -67,6 +67,9 @@ export const CONFIG = {
   sessionActiveMs: Number(process.env.LT_SESSION_ACTIVE_MS ?? 10 * 60 * 1000),
   sessionSweepMs: Number(process.env.LT_SESSION_SWEEP_MS || 60 * 1000),
   defaultTimeout: Number(process.env.DEFAULT_TIMEOUT || 30000),
+  /* Потолок времени browser_eval по urls: меньше типичного таймаута клиента (5 мин), чтобы
+     вместо обрыва без ответа вернуть снятые страницы и список оставшихся. */
+  evalUrlsBudgetMs: Number(process.env.LT_EVAL_URLS_BUDGET_MS || 4 * 60 * 1000),
   /** Порог расхождения визуальной регрессии в процентах пикселей. */
   visualThreshold: Number(process.env.VISUAL_THRESHOLD || 0.1),
   /*

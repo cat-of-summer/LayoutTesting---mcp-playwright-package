@@ -10,7 +10,7 @@ STEPS:
   2. For every id from the task — path: a frame or a child node? A child → its parent in figma_inspect.
   3. figma_inspect(canvas, depth: 1) + figma_export(frames in batches of 4-7, kind: "render", compact: true) - identify by eye; parts: "children" for tall frames. Never render a whole canvas.
   4. Nodes with [clip] in the outline — what the parent cuts off: clipped in the figma_export answer.
-  5. Table frame → width → what it is → build or not; show it to the human.
+  5. Table frame → width → what it is → build or not; show the human, then figma_sync(frames, route).
 
 ## 1.1 Pull the frames
 
@@ -70,6 +70,23 @@ What to expect:
 A table: frame → width → what it is (a page, a state, a draft, reference material) → do we build
 it or not. As separate rows — nodes of which only a part is visible (`clipped`), and elements
 that are not in the frame but implied (header, footer, modals): where they were found.
+
+**Frame copies.** A `copies` mark in figma_sync, figma_inspect and figma_find answers is the same
+frame on another page (Design, "Description", "Description 2"). Which one is the main one and how
+they differ (texts, paint, sizes, composition) - `figma_variants(frame, copies: true)`;
+`confident: false` is a question for the human. The table gets the main one, and what the copies
+add (notes, another car) goes on a separate row.
+
+**Record the map.** After confirmation - one call per site page:
+
+```
+figma_sync([desktop, mobile], route: "/branches/*")
+```
+
+From then on figma_compare, figma_spacing and page_ready take the frame by url or sessionId
+themselves, figma_breakpoints by the page address. The map lives in the stand volume; save its copy
+(`routes` in `figma_status` with figma) into the project, for example `figma-routes.json`: on a
+new stand it is restored by the same figma_sync calls with route.
 
 ## 1.4 A large canvas
 

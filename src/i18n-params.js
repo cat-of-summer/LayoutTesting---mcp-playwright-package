@@ -342,8 +342,8 @@ const EN = {
   'Сколько строк или записей показать': 'How many lines or entries to show',
   'Значение становится токеном с этого числа использований. По умолчанию 2':
     'A value becomes a token from this many uses. Default 2',
-  'Кадры одного экрана разной ширины: десктоп, планшет, мобильная':
-    'Frames of one screen at different widths: desktop, tablet, mobile',
+  'Кадры одного экрана разной ширины: десктоп, планшет, мобильная; или адрес страницы из карты':
+    'Frames of one screen at different widths: desktop, tablet, mobile; or a page address from the map',
   'Показывать и закрытые треды. По умолчанию только открытые':
     'Include resolved threads too. Open ones only by default',
   'Спросить Figma заново, а не взять список из кэша на 5 минут':
@@ -366,8 +366,8 @@ const EN = {
   'Адрес страницы: без sessionId стенд откроет её сам шириной кадра, с sessionId перейдёт на неё в сессии':
     'A page address: without sessionId the stand opens it itself at the frame width, with sessionId it navigates the session there',
   'Блок на странице, которому соответствует кадр макета': 'The block on the page the design frame corresponds to',
-  'both (по умолчанию) — и смысловое, и попиксельное; semantic — только смысловое; pixel — только попиксельное':
-    'both (default) — semantic and pixel; semantic — semantic only; pixel — pixel only',
+  'both (по умолчанию) — и смысловое, и попиксельное; semantic — только смысловое; pixel — только попиксельное; typeface — начертание текстового узла против элемента: рядом, наложением и в числах':
+    'both (default) — semantic and pixel; semantic — semantic only; pixel — pixel only; typeface — the typeface of a text node against an element: side by side, overlaid and in numbers',
   'Допуск смещения в пикселях. По умолчанию 2': 'Offset tolerance in pixels. Default 2',
   'Не закрывать по простою; забытая дольше LT_SESSION_KEEPALIVE_IDLE_MS (2 ч) закроется сама': 'Do not close when idle; one forgotten for longer than LT_SESSION_KEEPALIVE_IDLE_MS (2 h) closes itself',
   'Что должно остаться на месте: сдвиг — в anchors.moved': 'What must stay in place: shifts go to anchors.moved',
@@ -379,13 +379,20 @@ const EN = {
   'Годные значения: селектор или name → значение': 'Valid values: selector or name → value',
   'intercept — перехватить (по умолчанию), real — на сервер, none — не отправлять': 'intercept — intercept (default), real — to the server, none — do not submit',
   'Сколько форм (5)': 'How many forms (5)',
-  'Узел-контейнер: ссылка figma.com или запись ключ:id': 'Container node: a figma.com link or a key:id entry',
+  'Узел-контейнер: ссылка figma.com или ключ:id; без него или ролью (mobile) - кадр из карты страниц по url':
+    'A container node: a figma.com link or key:id; without it or as a role (mobile) - the frame from the page map by url',
   'Пары узел ↔ селектор: расстояния между соседями списка': 'Node ↔ selector pairs: distances between list neighbours',
   'Для render: children — по секциям, tiles — каждый потомок отдельно и контакт-лист': 'For render: children — by section, tiles — each child separately plus a contact sheet',
   'Для svg: fill — контур заливки без обводки': 'For svg: fill — the fill outline without the stroke',
   'Адрес страницы. Без него — адрес открытой сессии sessionId': 'The page address. Without it, the address open in session sessionId',
   'Сессия, из которой взять адрес страницы': 'The session to take the page address from',
   'Кадры макета этой страницы всех ширин: ссылки figma.com или ключ:id': 'Design frames of this page at every width: figma.com links or key:id entries',
+  'Путь страницы сайта (/branches/*): записать кадры как её макет; файл без node-id - удалить запись':
+    'A site page path (/branches/*): record the frames as its design; a file without node-id removes the entry',
+  'Кадр: ссылка figma.com или ключ:id; без него или ролью (mobile) - из карты страниц по url':
+    'A frame: a figma.com link or key:id; without it or as a role (mobile) - from the page map by url',
+  'Копии кадра на других страницах: разница и какая основная':
+    'Copies of the frame on other pages: the difference and which one is main',
   'Ширины прогона. По умолчанию — ширины кадров и стандартные между ними': 'Widths to run at. By default the frame widths and the standard ones between them',
   'Прогоны из журнала моложе этого (мин) не повторяются. По умолчанию 30': 'Runs in the journal younger than this (min) are not repeated. Default 30',
   'missing (по умолчанию) — только недостающее и устаревшее; all — всё заново': 'missing (default) — only what is missing or stale; all — everything again',
@@ -425,6 +432,10 @@ const EN = {
     "Substitutions for {{name}} in scenario steps",
   "С urls: вернуться на исходную страницу":
     "With urls: go back to the original page",
+  'Ждать перед скриптом: селектор или js: выражение': 'Wait before the script: a selector or a js: expression',
+  'Ждать waitFor, мс (10000)': 'Wait for waitFor, ms (10000)',
+  'С urls: предел, мс (240000), потом частичный ответ': 'With urls: the limit, ms (240000), then a partial answer',
+  'С urls: продолжить прерванный прогон': 'With urls: continue an interrupted run',
   "Только эти типы ресурсов; без pattern — на всех адресах. Отключить медиа: [\"image\",\"media\"]":
     "Only these resource types; without pattern — on every address. Turn media off: [\"image\",\"media\"]",
   "Для get: куки только этого домена и поддоменов":
