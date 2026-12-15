@@ -20,7 +20,7 @@ import { ALL_CHECKS } from '../audit.js';
 import { IMAGE_MIME, capped, cappedText, json, linkBlocks, text } from './shared.js';
 import { inlineImage } from '../checks/visual.js';
 import { resolveInArtifacts, resolveInRoot } from '../paths.js';
-import { currentImageTag, upgradeSteps } from '../update.js';
+import { currentImageTag } from '../update.js';
 import { langInfo, t } from '../i18n.js';
 import { status as guideStatus } from '../guide.js';
 import { resolveSelection, vocabulary } from './groups.js';
@@ -261,11 +261,9 @@ export async function buildStandInfo({ update, selection = resolveSelection('all
   return {
     /* Тег образа, он же то, что сравнивается с релизом в update. unknown — стенд поднят без тега. */
     version: currentImageTag() ?? 'unknown',
-    /* Порядок обновления кладём прямо сюда: уведомление без инструкции заставляет
-       агента гадать или искать документацию снаружи. */
-    update: update
-      ? { ...update, upgrade: update.upgrade || upgradeSteps(update.latest) }
-      : { updateAvailable: null, unavailable: 'проверка не выполнялась' },
+    /* Порядок обновления checkForUpdate кладёт сам - когда есть куда обновляться или тег не
+       закреплён. Подставлять его всегда нельзя: стенду новее релиза из кэша он предлагал откат. */
+    update: update ?? { updateAvailable: null, unavailable: 'проверка не выполнялась' },
     language: langInfo(),
     dirs: DIRS,
     publicBaseUrl: CONFIG.publicBaseUrl,

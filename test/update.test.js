@@ -209,3 +209,19 @@ test('свежий кэш сравнивается с текущим тегом,
   assert.equal(fresh.upgrade, undefined, 'порядок обновления без обновления не нужен');
   assert.equal(fresh.current.imageTag, '0.0.8');
 });
+
+test('кэш, снятый до выхода текущего релиза, не отвечает "последняя старее текущей"', async () => {
+  const file = cacheFile();
+  await fsp.writeFile(file, JSON.stringify({ checkedAt: new Date().toISOString(), latest: 'v1.0.0', publishedAt: '2026-12-15T15:07:57Z' }));
+  const { impl, calls } = registry('1.0.2');
+  const result = await check('ghcr.io/o/a:1.0.2', { force: false, cacheFile: file, fetchImpl: impl });
+  assert.equal(calls.length, 1, 'стенд 1.0.2 при кэше "последняя 1.0.0" обязан спросить GitHub заново');
+  assert.equal(result.latest, '1.0.2');
+  assert.equal(result.fromCache, false);
+  assert.equal(result.updateAvailable, false);
+  assert.equal(result.upgrade, undefined, 'обновляться некуда - и инструкции быть не должно');
+
+  const again = await check('ghcr.io/o/a:1.0.2', { force: false, cacheFile: file, fetchImpl: impl });
+  assert.equal(again.fromCache, true, 'свежий кэш с актуальным релизом берётся как обычно');
+  assert.equal(calls.length, 1);
+});

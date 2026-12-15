@@ -190,7 +190,10 @@ export async function checkForUpdate({
     let fromCache = false;
     if (!force) {
       const cached = await readCache(cacheFile, now);
-      if (cached?.latest) {
+      /* Текущий тег новее закэшированного "последнего" - кэш снят до выхода этого релиза
+         (стенд обновили раньше, чем кэш протух), и он отвечал бы "последняя 1.0.0" стенду 1.0.2. */
+      const stale = cached?.latest && comparable(current.imageTag) && compareVersions(current.imageTag, cached.latest) > 0;
+      if (cached?.latest && !stale) {
         latest = { tag: cached.latest, publishedAt: cached.publishedAt, checkedAt: cached.checkedAt };
         fromCache = true;
       }

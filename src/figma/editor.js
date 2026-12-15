@@ -183,7 +183,9 @@ function failFile(fileKey, state, reason, diag = null) {
 
 /** Забыть состояние файла: figma_status с refresh проверяет его заново, а не отвечает из памяти. */
 export function editorForget(fileKey) {
-  files.delete(fileKey);
+  /* Забываются отказы, а не успех: ready и идущая загрузка - живое состояние вкладки, после
+     сброса figma_status называл открытый файл "ещё не открывался". */
+  if (!['ready', 'loading'].includes(files.get(fileKey)?.state)) files.delete(fileKey);
 }
 
 /** Что делать с файлом на просмотр — одним текстом для ошибки, figma_status и подсказок. */

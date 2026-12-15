@@ -370,12 +370,19 @@ async function commentFrames(fileKey, comments, own, { client, resolved = false,
   return { frames, notSynced: missing.slice(0, 10) };
 }
 
-/**
- * Комментарии узла для figma_inspect и figma_spec — только из кэша: эти инструменты запросов не
- * тратят. Списка нет — так и говорим, с тем, чем его получить.
+/*
+ * Комментарии узла для figma_inspect и figma_spec. Кэш старше COMMENTS_STALE_MS обновляется
+ * одним запросом: комментарии - tier 2 без месячного потолка, а кэш без срока отдавал
+ * трёхнедельные замечания как текущие. Не вышло (нет токена, 429) - кэш с его датой. Списка нет
+ * вовсе - так и говорим, с тем, чем его получить.
  */
+const COMMENTS_STALE_MS = 6 * 60 * 60 * 1000;
+
 async function commentsOf(fileKey, snapshot, nodeId) {
-  const cached = await readCachedComments(fileKey);
+  let cached = await readCachedComments(fileKey);
+  if (!cached || Date.now() - Date.parse(cached.fetchedAt) > COMMENTS_STALE_MS) {
+    cached = (await fetchComments(fileKey, { refresh: true }).catch(() => null)) ?? cached;
+  }
   if (!cached) {
     return { unknown: true, how: 'figma_comments по этому узлу: список комментариев ещё не загружался' };
   }
@@ -1295,7 +1302,9 @@ export function register(mcp) {
 
       return json({
         rest,
-        editor,
+        /* Состояние редактора - после проверки файла: refresh и deep меняют его, и снятое до них
+           противоречило блоку file в том же ответе. */
+        editor: figma ? { ...(await editorStatus()), ...(loginError ? { loginError } : {}) } : editor,
         ...(file ? { file } : {}),
         api: await checkFigmaApi(),
         cache: { files: await cachedFiles() },
