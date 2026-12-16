@@ -73,6 +73,81 @@ const stepParser = z
   })
   .strict();
 
+/*
+ * Краткая запись шага.
+ *
+ * Описание steps перечисляло «screenshot (name, clip…), eval и expect (expression), goto (url),
+ * reload», и агенты читали это как ключи шага: {action: "wait", duration: 200, screenshot: true},
+ * {eval: "game.score"}. Строгая схема отвечала «Unrecognized key(s) in object: 'screenshot'» —
+ * описание обещало то, чего схема не принимала. Теперь обе записи равноправны:
+ *
+ *   {screenshot: true | "имя" | {name, clip, …}}  — шаг screenshot;
+ *   {eval: "выражение"}, {expect: "выражение" | {expression, timeout}} — eval и expect;
+ *   {goto: "url"}, {reload: true}, {wait: мс | "селектор"} — переход, перезагрузка, пауза;
+ *   {action: …, screenshot: …} и {action: …, eval: …} — действие, а следом кадр или чтение.
+ *
+ * Разворачивается до строгой проверки, поэтому опечатка в остальных полях по-прежнему ошибка.
+ */
+const SHORT_KEYS = ['screenshot', 'eval', 'expect', 'goto', 'reload', 'wait'];
+/* Что может идти следом за действием в том же объекте: кадр после паузы, чтение после клика. */
+const AFTER_KEYS = ['screenshot', 'eval', 'expect'];
+
+function shortStep(key, value, i) {
+  const fail = (what) => {
+    throw new Error(`Шаг ${i}: ${key} — ${what}`);
+  };
+  const object = value && typeof value === 'object' && !Array.isArray(value);
+  switch (key) {
+    case 'screenshot':
+      if (value === true) return { action: 'screenshot' };
+      if (typeof value === 'string') return { action: 'screenshot', name: value };
+      if (object) return { ...value, action: 'screenshot' };
+      return fail('true, имя кадра или объект с полями кадра (name, clip, selector, fullPage, inline…)');
+    case 'eval':
+      if (typeof value === 'string') return { action: 'eval', expression: value };
+      if (object) return { ...value, action: 'eval' };
+      return fail('строка с выражением');
+    case 'expect':
+      if (typeof value === 'string') return { action: 'expect', expression: value };
+      if (object) return { ...value, action: 'expect' };
+      return fail('строка с выражением или {expression, timeout}');
+    case 'goto':
+      if (typeof value === 'string') return { action: 'goto', url: value };
+      if (object) return { ...value, action: 'goto' };
+      return fail('адрес строкой');
+    case 'reload':
+      if (value === true || value === undefined) return { action: 'reload' };
+      if (object) return { ...value, action: 'reload' };
+      return fail('true');
+    case 'wait':
+      if (typeof value === 'number') return { action: 'wait', duration: value };
+      if (typeof value === 'string') return { action: 'wait', selector: value };
+      if (object) return { ...value, action: 'wait' };
+      return fail('пауза в мс числом или селектор строкой');
+    default:
+      return fail('неизвестная краткая запись');
+  }
+}
+
+/** Развернуть краткую запись в один или два полных шага. Полная запись проходит как есть. */
+export function expandStep(raw, i) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [raw];
+  if (raw.action === undefined) {
+    const keys = SHORT_KEYS.filter((key) => key in raw);
+    if (keys.length !== 1) return [raw];
+    const [key] = keys;
+    const { [key]: value, ...rest } = raw;
+    const step = shortStep(key, value, i);
+    /* Подпись и прочие поля рядом с краткой записью относятся к тому же шагу. */
+    return [{ ...rest, ...step }];
+  }
+  const after = AFTER_KEYS.filter((key) => key in raw && key !== raw.action);
+  if (!after.length) return [raw];
+  const first = { ...raw };
+  for (const key of after) delete first[key];
+  return [first, ...after.map((key) => shortStep(key, raw[key], i))];
+}
+
 export function parseStep(raw, i) {
   const parsed = stepParser.safeParse(raw);
   if (parsed.success) return parsed.data;
@@ -90,7 +165,16 @@ export function parseStep(raw, i) {
 export function parseSteps(steps) {
   if (!Array.isArray(steps) || !steps.length) throw new Error('steps — непустой массив шагов.');
   if (steps.length > MAX_STEPS) throw new Error(`В пакете ${steps.length} шагов, предел ${MAX_STEPS}. Разбейте на несколько вызовов.`);
-  const parsed = steps.map((raw, i) => parseStep(raw, i));
+  const parsed = steps.flatMap((raw, i) => {
+    const expanded = expandStep(raw, i);
+    return expanded.map((one) => {
+      const step = parseStep(one, i);
+      /* Номер шага в переданном пакете: краткая запись {action, screenshot} даёт два шага. */
+      if (expanded.length > 1) Object.defineProperty(step, 'of', { value: i, enumerable: false });
+      return step;
+    });
+  });
+  if (parsed.length > MAX_STEPS) throw new Error(`После разворота краткой записи в пакете ${parsed.length} шагов, предел ${MAX_STEPS}. Разбейте на несколько вызовов.`);
   for (const [i, step] of parsed.entries()) {
     if (step.action === 'goto' && !step.url) throw new Error(`Шаг ${i}: для goto нужен url.`);
     if ((step.action === 'expect' || step.action === 'eval') && !step.expression) throw new Error(`Шаг ${i}: для ${step.action} нужен expression.`);
@@ -135,13 +219,13 @@ export async function runSteps(session, steps) {
       } else {
         out = await perform(session, step);
       }
-      done.push({ i, ...(step.label ? { label: step.label } : {}), atMs: at, ms: Date.now() - started - at, ...out });
+      done.push({ i, ...(step.of !== undefined ? { of: step.of } : {}), ...(step.label ? { label: step.label } : {}), atMs: at, ms: Date.now() - started - at, ...out });
     } catch (err) {
       const released = await releaseHeld(session);
       return {
         steps: done,
         ...(hasExpect ? { passed: false } : {}),
-        failed: { i, action: step.action, ...(step.label ? { label: step.label } : {}), atMs: at, error: err.message, ...(err.actual !== undefined ? { actual: err.actual } : {}) },
+        failed: { i, ...(step.of !== undefined ? { of: step.of } : {}), action: step.action, ...(step.label ? { label: step.label } : {}), atMs: at, error: err.message, ...(err.actual !== undefined ? { actual: err.actual } : {}) },
         ...(released.length ? { released, releasedNote: 'Пакет оборвался с зажатым: отпущено, чтобы кнопка не висела до конца сессии.' } : {}),
         ...(inline.length ? { inline } : {}),
       };

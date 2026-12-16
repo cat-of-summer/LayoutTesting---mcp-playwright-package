@@ -20,8 +20,8 @@ export function register(server) {
     {
       title: t({ ru: 'Web Vitals', en: "Web Vitals" }),
       description: t({
-        ru: 'CLS, LCP, FCP, TTFB для указанного URL с перечислением элементов, сдвинувших layout. Ловит то, чего не видно на статичном скриншоте.',
-        en: "CLS, LCP, FCP and TTFB for a URL, with the elements that shifted the layout listed. Catches what a static screenshot cannot show: content jumping while the page loads.",
+        ru: 'CLS, LCP, FCP, TTFB для указанного URL с перечислением элементов, сдвинувших layout, и их рамками до и после. Ловит то, чего не видно на статичном скриншоте.',
+        en: "CLS, LCP, FCP and TTFB for a URL, with the elements that shifted the layout listed with their boxes before and after. Catches what a static screenshot cannot show: content jumping while the page loads.",
       }),
       inputSchema: { url: z.string(), settleMs: z.number().optional(), ...profileCoreSchema },
     },

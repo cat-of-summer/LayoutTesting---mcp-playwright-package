@@ -2314,8 +2314,8 @@ export function register(mcp) {
     {
       title: t({ ru: 'Выгрузка из макета', en: 'Export from the design' }),
       description: t({
-        ru: 'Файлы из макета в артефакты с постоянными ссылками: render — PNG узла, высокие кадры режутся на читаемые части, страница Figma — плиткой; svg — иконки с currentColor или контур заливки; image — растровые заливки, кадрированные как в макете. Файл открыт только на просмотр — выгрузка кнопкой Export интерфейса Figma.',
-        en: 'Files from the design into artifacts with permanent links: render — a PNG of a node, tall frames cut into readable parts, a Figma page as tiles; svg — icons with currentColor or a fill outline; image — raster fills cropped as in the design. A view-only file is exported with the Export button of the Figma interface.',
+        ru: 'Файлы из макета в артефакты с постоянными ссылками: render — PNG узла, высокие кадры режутся на читаемые части, страница Figma — плиткой; svg — иконки с currentColor или контур заливки; image — растровые заливки, кадрированные как в макете, с transform узла. Файл открыт только на просмотр — выгрузка кнопкой Export интерфейса Figma.',
+        en: 'Files from the design into artifacts with permanent links: render — a PNG of a node, tall frames cut into readable parts, a Figma page as tiles; svg — icons with currentColor or a fill outline; image — raster fills cropped as in the design, with the node transform. A view-only file is exported with the Export button of the Figma interface.',
       }),
       inputSchema: {
         figma: refsSchema,
@@ -2343,6 +2343,7 @@ export function register(mcp) {
           .optional()
           .describe(d('Для svg: fill — контур заливки без обводки')),
         dropBackground: z.boolean().optional().describe(d('Для svg трейса растра: убрать светлую подложку кадра')),
+        applyTransform: z.boolean().optional().describe(d('Для image: применить transform узла к файлу')),
         channel: z
           .enum(['auto', 'ui'])
           .optional()
@@ -2350,7 +2351,7 @@ export function register(mcp) {
         compact: z.boolean().optional().describe(d('Полный ответ в артефакт, в контекст только счётчики и адреса файлов')),
       },
     },
-    async ({ figma, kind = 'render', scale, clip, inline = false, parts = 'auto', geometry = 'render', dropBackground = false, channel = 'auto', compact = false }) => {
+    async ({ figma, kind = 'render', scale, clip, inline = false, parts = 'auto', geometry = 'render', dropBackground = false, applyTransform = false, channel = 'auto', compact = false }) => {
       const reply = async (res) =>
         json(
           compact
@@ -2377,7 +2378,7 @@ export function register(mcp) {
         }
       };
       if (kind === 'svg') return reply(await viaUi(async () => withBudget(await exportSvg(figma, { ...options, geometry, dropBackground }))));
-      if (kind === 'image') return reply(await withBudget(await exportImages(figma, { ...options, scales: scale ? [scale] : [1, 2] })));
+      if (kind === 'image') return reply(await withBudget(await exportImages(figma, { ...options, scales: scale ? [scale] : [1, 2], applyTransform })));
 
       if (clip && figma.length !== 1) throw new Error('clip относится к одному узлу: передайте ровно одну ссылку.');
       const result = await viaUi(async () => withBudget(await exportRender(figma, { ...options, scale, clip, parts })));

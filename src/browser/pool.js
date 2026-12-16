@@ -19,7 +19,7 @@ import {
   responseFacts,
   sameDocument,
 } from './response.js';
-import { assetFreshness, bustRoute, ownAssets } from './assets-check.js';
+import { assetFreshness, bustRoute, devServerSigns, ownAssets } from './assets-check.js';
 import { scriptTampering } from '../checks/settled.js';
 import { t } from '../i18n.js';
 import { currentClient } from './client.js';
@@ -858,6 +858,16 @@ export function motionFacts(session, { revealed = null } = {}) {
 /** Сколько исходного HTML держать на сессии: боевые каталоги бывают по мегабайту и больше. */
 const RAW_KEEP = 2 * 1024 * 1024;
 
+const originOf = (url) => {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+};
+/** Тот же сайт: dev-сервер, распознанный на одном, о другом ничего не говорит. */
+const sameOrigin = (origin, url) => Boolean(origin) && origin === originOf(url);
+
 export async function gotoAndSettle(
   session,
   url,
@@ -915,7 +925,7 @@ export async function gotoAndSettle(
     await session.context.unroute('**/*', session.buster.handler).catch(() => {});
     session.buster = null;
   }
-  const buster = bustAssets ? bustRoute(page, url) : null;
+  const buster = bustAssets ? bustRoute(page, url, { devServer: sameOrigin(session.devServer?.origin, url) ? session.devServer : null }) : null;
   if (buster) {
     await session.context.route('**/*', buster.handler);
     session.buster = buster;
@@ -1155,17 +1165,35 @@ export async function gotoAndSettle(
    * Повторный заход — это перепроверка после правки. Тот же файл по адресу и с параметром:
    * разные тела значат, что старое отдаёт кэш на сервере, и снятый кэш браузера ни при чём.
    */
-  if ((repeat || buster) && !timedOut) {
-    const assets = ownAssets(session.logs.network.slice(logMark), session.page.url());
+  /*
+   * Dev-сервер (Vite, Astro) — по запросам этого перехода, исходному HTML и заголовкам. На нём
+   * тело по адресу с параметром другое по устройству, и сверка давала ложные staleAssets на
+   * каждом переходе. Запоминается на сессии: следующий bustAssets не тронет его модули.
+   */
+  const navEntries = session.logs.network.slice(logMark);
+  const dev = devServerSigns({ urls: navEntries.map((entry) => entry.url), html: session.lastResponse.body || '', headers: session.lastResponse.headers }) || buster?.devServer() || null;
+  session.devServer = dev ? { ...dev, origin: originOf(session.page.url()) } : null;
+  if ((repeat || buster) && !timedOut && dev) {
+    result.devServer = dev;
+    result.devServerNote = t({
+      ru: `Dev-сервер (${dev.kind}): серверный кэш по адресу не сверяется — модуль с параметром у него другой модуль, а не другая версия файла, и staleAssets был бы ложным.${buster ? ' bustAssets не применён к его модулям: модуль с лишним параметром стал бы второй копией (виртуальные модули Astro так ломались).' : ''} Если правка не видна — смотрите HMR в page_logs и перезапустите dev-сервер.`,
+      en: `A dev server (${dev.kind}): the per-address server cache is not checked — a module with a parameter is a different module there, not another version of the file, and staleAssets would be false.${buster ? ' bustAssets was not applied to its modules: a module with an extra parameter would become a second copy (Astro virtual modules broke this way).' : ''} If the edit is not visible, check HMR in page_logs and restart the dev server.`,
+    });
+  }
+  if ((repeat || buster) && !timedOut && !dev) {
+    const assets = ownAssets(navEntries, session.page.url());
     const stale = assets.length ? await assetFreshness(session.context.request, assets).catch(() => null) : null;
     if (stale) {
       result.staleAssets = stale;
       result.staleAssetsNote = buster
         ? 'Сервер отдаёт другую версию файла по тому же адресу; до следующего перехода свои CSS и JS берутся с параметром, мимо кэша. Сбросьте кэш сервера (nginx open_file_cache, CDN) или смените версию в ссылке.'
-        : 'Сервер отдаёт другую версию файла по тому же адресу: по адресу с параметром тело другое. Старое лежит в кэше сервера (nginx open_file_cache, CDN, кэш dev-сервера), а не в браузере. Разово пробить — browser_goto с bustAssets: true.';
+        : 'Сервер отдаёт другую версию файла по тому же адресу: по адресу с параметром тело другое. Старое лежит в кэше сервера (nginx open_file_cache, CDN), а не в браузере. Разово пробить — browser_goto с bustAssets: true.';
     }
   }
-  if (buster) result.bustedAssets = buster.hits();
+  if (buster) {
+    result.bustedAssets = buster.hits();
+    if (buster.skipped()) result.bustSkipped = buster.skipped();
+  }
   if (session.lastResponse.tampering) result.scriptWarnings = session.lastResponse.tampering;
 
   const warnings = summarizeFailures(session.logs.network.slice(logMark));

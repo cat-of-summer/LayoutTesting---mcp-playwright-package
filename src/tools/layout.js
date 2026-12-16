@@ -14,6 +14,7 @@ import { runInteractions, INTERACTION_ACTIONS } from '../checks/interaction.js';
 import { matchedRules } from '../checks/cssom.js';
 import { elementLayers } from '../checks/layers.js';
 import { diffTrees, highlightDiff, snapshotTree } from '../checks/layout-diff.js';
+import { WATCH_MAX_MS, watchLayout } from '../checks/watch.js';
 import { ignoreSchema, json, statesSchema, stepSchema, text } from './shared.js';
 import { inStates, inStatesAcrossWidths } from '../checks/states.js';
 import { interactionScope, layoutSignature, recordForms, recordInteraction, recordLayout } from '../checks/ready.js';
@@ -42,7 +43,7 @@ export function register(server) {
         include: z
           .array(z.string())
           .optional()
-          .describe(d('Разбирать только эти блоки — шапка и подвал иначе набивают счётчики своими находками')),
+          .describe(d('Разбирать только эти блоки: шапка и подвал иначе шумят')),
         exclude: z.array(z.string()).optional().describe(d('Не разбирать эти блоки')),
         ignore: ignoreSchema('categories'),
         widths: z.array(z.number()).optional().describe(d('Прогнать по этим ширинам окна сводкой; окно вернётся к исходному')),
@@ -55,10 +56,14 @@ export function register(server) {
         settled: z
           .boolean()
           .optional()
-          .describe(d('Дойти до каждого контрола, дождаться конца анимаций и проверить, что сверху: перекрытые кнопки, блоки поверх шапки, кнопки ряда не на одной линии, текст не по центру')),
+          .describe(d('Дойти до каждого контрола после анимаций и проверить, что сверху: перекрытые кнопки, блоки поверх шапки, ряд кнопок, центровка текста')),
+        revealHidden: z
+          .boolean()
+          .optional()
+          .describe(d('opacity: 0 (reveal) — как в конечном состоянии')),
       },
     },
-    async ({ sessionId, minTarget, contrastRatio, maxItems, categories, include, exclude, ignore, widths, states, inkMargin, overlapIgnore, settled = false }) => {
+    async ({ sessionId, minTarget, contrastRatio, maxItems, categories, include, exclude, ignore, widths, states, inkMargin, overlapIgnore, settled = false, revealHidden = false }) => {
       const session = getSession(sessionId);
       const options = {
         minTarget,
@@ -70,6 +75,7 @@ export function register(server) {
         inkMargin,
         overlapIgnore,
         ignore,
+        revealHidden,
         frozen: Boolean(session.motionFrozen),
       };
       const check = () =>
@@ -200,12 +206,13 @@ export function register(server) {
     {
       title: t({ ru: 'Геометрия до и после правки', en: 'Geometry before and after an edit' }),
       description: t({
-        ru: 'Проверка одной правки: save — снимок блока до неё, compare — после; ответ — что сдвинулось и на сколько, что пропало и появилось, какие стили поменялись.',
-        en: 'Checks one edit: save snapshots the block before it, compare after; the answer is what moved and by how much, what vanished or appeared and which styles changed.',
+        ru: 'Проверка одной правки: save — снимок блока до неё, compare — после; ответ — что сдвинулось и на сколько, что пропало и появилось, какие стили поменялись. watch — кто менял размер и положение за duration мс.',
+        en: 'Checks one edit: save snapshots the block before it, compare after; the answer is what moved and by how much, what vanished or appeared and which styles changed. watch — who changed size and position over duration ms.',
       }),
       inputSchema: {
         sessionId: z.string(),
-        action: z.enum(['save', 'compare']).describe(d('save — снимок до правки, compare — после')),
+        action: z.enum(['save', 'compare', 'watch']).describe(d('save — снимок до правки, compare — после, watch — следить duration мс')),
+        duration: z.number().optional().describe(d('Для watch: сколько мс следить (3000, до 30000)')),
         selector: z.string().optional().describe(d('Корень снимка; при compare берётся из сохранённого. По умолчанию body')),
         name: z.string().optional().describe(d('Имя снимка в сессии, по умолчанию default')),
         threshold: z.number().optional().describe(d('Порог сдвига в px, по умолчанию 1')),
@@ -214,8 +221,19 @@ export function register(server) {
         maxItems: z.number().optional(),
       },
     },
-    async ({ sessionId, action, selector, name = 'default', threshold = 1, highlight = false, update = false, maxItems = 30 }) => {
+    async ({ sessionId, action, selector, name = 'default', threshold = 1, highlight = false, update = false, maxItems = 30, duration }) => {
       const session = getSession(sessionId);
+      if (action === 'watch') {
+        const watched = await watchLayout(session.page, { selector: selector || 'body *', duration: duration ?? 3000, threshold, maxItems });
+        if (watched.error) throw new Error(watched.error);
+        return json({
+          ...watched,
+          ...(duration > WATCH_MAX_MS ? { durationNote: `Предел наблюдения ${WATCH_MAX_MS} мс: дольше — несколькими вызовами.` } : {}),
+          ...(session.motionFrozen && !watched.changed
+            ? { motionNote: 'Сессия с замороженным движением: анимации и переходы остановлены, и наблюдать в ней почти нечего. Для анимаций — сессия с animations: "allow".' }
+            : {}),
+        });
+      }
       session.layoutSnapshots ??= new Map();
       if (action === 'save') {
         const snap = await snapshotTree(session.page, selector || 'body');

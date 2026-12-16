@@ -124,6 +124,56 @@ function collectLayoutIssues(options) {
     style.display !== 'none' &&
     Number(style.opacity) !== 0;
 
+  /*
+   * Невидимый текст. opacity не наследуется, но умножается: у потомка блока с opacity: 0 своя
+   * opacity равна 1, а на экране его нет. Отзыв с Astro-сайта: одна страница давала 3 находки
+   * lowContrast в живой сессии и 11 в замороженной — reveal-анимации прятали блоки, и они молча
+   * выпадали из проверки. Теперь такой текст не проверяется на контраст и перекрытие (судить о
+   * невидимом нечего), но считается: skippedInvisible в ответе говорит, сколько и где.
+   */
+  const opacityCache = new Map();
+  const effectiveOpacity = (el) => {
+    if (!el || el.nodeType !== 1) return 1;
+    if (opacityCache.has(el)) return opacityCache.get(el);
+    const own = Number(getComputedStyle(el).opacity);
+    const value = (Number.isFinite(own) ? own : 1) * effectiveOpacity(el.parentElement);
+    opacityCache.set(el, value);
+    return value;
+  };
+  const hasOwnTextNode = (el) => Array.from(el.childNodes).some((n) => n.nodeType === 3 && n.nodeValue.trim().length > 1);
+  const invisible = { count: 0, examples: [] };
+  const fadedSet = new Set();
+  const noteInvisible = (el) => {
+    invisible.count += 1;
+    if (invisible.examples.length < 5) invisible.examples.push(cssPath(el));
+  };
+
+  /*
+   * Слайды карусели. Swiper с effect: creative держит задние слайды стопкой под активным, и
+   * coveredText честно видел текст под непрозрачным слоем — только этот слой и есть соседний
+   * слайд. Неактивный слайд, закрытый чем-то из той же карусели, — устройство виджета, а не
+   * дефект: такие случаи идут в exempt.coveredText и счётчик coveredTextSlides вне total.
+   * Текст под чужим слоем (шапка, баннер) остаётся находкой и в слайде.
+   */
+  const SLIDE = '.swiper-slide, .splide__slide, .slick-slide, .glide__slide, .carousel-item, .f-carousel__slide, .embla__slide, [aria-roledescription="slide"]';
+  const CAROUSEL = '.swiper, .swiper-container, .splide, .slick-slider, .glide, .carousel, .f-carousel, .embla, [aria-roledescription="carousel"]';
+  const ACTIVE_SLIDE = /(^|\s)(swiper-slide-active|swiper-slide-duplicate-active|is-active|slick-current|glide__slide--active|active|is-selected)(\s|$)/;
+  const slideCovered = [];
+  const inactiveSlide = (el, cover) => {
+    const slide = el.closest(SLIDE);
+    if (!slide || ACTIVE_SLIDE.test(slide.getAttribute('class') || '')) return null;
+    const root = slide.closest(CAROUSEL) || slide.parentElement?.parentElement || slide.parentElement;
+    if (!cover || !root || !root.contains(cover)) return null;
+    /* Слайд за пределами окна карусели тоже не активен, но его перекрытие и так не видно. */
+    return slide;
+  };
+  const exemptSlide = (el, cover, text) => {
+    const slide = inactiveSlide(el, cover);
+    if (!slide) return false;
+    slideCovered.push({ selector: cssPath(el), text: String(text || '').slice(0, 60), slide: cssPath(slide), coveredBy: cssPath(cover) });
+    return true;
+  };
+
   /**
    * Приём «скрыто визуально, доступно скринридеру»: крошечная коробка с clip.
    * Такой узел обрезан намеренно и обрезанным текстом не считается.
@@ -569,8 +619,17 @@ function collectLayoutIssues(options) {
   for (const el of all) {
     const style = getComputedStyle(el);
     const rect = el.getBoundingClientRect();
-    if (!isVisible(el, style, rect)) continue;
+    if (!isVisible(el, style, rect)) {
+      if (Number(style.opacity) === 0 && rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden' && hasOwnTextNode(el)) noteInvisible(el);
+      continue;
+    }
     visible.push({ el, style, rect });
+    /* Своя opacity не ноль, а у предка — ноль: текста на экране нет, проверки текста его пропускают. */
+    const faded = hasOwnTextNode(el) && effectiveOpacity(el) < 0.01;
+    if (faded) {
+      fadedSet.add(el);
+      noteInvisible(el);
+    }
 
     // Горизонтальный вылет за viewport — самая частая поломка адаптива.
     {
@@ -642,7 +701,7 @@ function collectLayoutIssues(options) {
     }
 
     // Текст, закрытый непрозрачным слоем. Частый исход правки оверлеев и «шапок».
-    if (issues.coveredText.length < maxItems) {
+    if (!faded && issues.coveredText.length < maxItems) {
       const ownText = Array.from(el.childNodes)
         .filter((n) => n.nodeType === 3)
         .map((n) => n.nodeValue.trim())
@@ -690,7 +749,7 @@ function collectLayoutIssues(options) {
         }
         /* Две точки из трёх — уже половина строки под чужим слоем; три из трёх требовали
            закрытия целиком, и подпись, закрытая снизу, проходила чистой. */
-        if (coveredCount >= 2) {
+        if (coveredCount >= 2 && !exemptSlide(el, cover, ownText)) {
           issues.coveredText.push({
             selector: cssPath(el),
             text: ownText.slice(0, 60),
@@ -706,7 +765,7 @@ function collectLayoutIssues(options) {
     }
 
     // Контраст текста: считаем только для узлов с собственным текстом.
-    if (issues.lowContrast.length < maxItems) {
+    if (!faded && issues.lowContrast.length < maxItems) {
       const ownText = Array.from(el.childNodes)
         .filter((n) => n.nodeType === 3)
         .map((n) => n.nodeValue.trim())
@@ -992,6 +1051,7 @@ function collectLayoutIssues(options) {
     const candidates = [];
     for (const { el, style, rect } of visible) {
       if (candidates.length >= 30) break;
+      if (fadedSet.has(el)) continue;
       if (style.position === 'absolute' || style.position === 'fixed' || !hasText(el)) continue;
       let host = el.parentElement;
       while (host && getComputedStyle(host).display.startsWith('inline')) host = host.parentElement;
@@ -1042,7 +1102,7 @@ function collectLayoutIssues(options) {
         }
       }
       const selector = cssPath(el);
-      if (cover && !known.has(selector)) {
+      if (cover && !known.has(selector) && !exemptSlide(el, cover, label(el))) {
         issues.coveredText.push({
           selector,
           text: label(el),
@@ -1499,6 +1559,7 @@ function collectLayoutIssues(options) {
   if (contentFree.length) counts.contentOverflowFree = contentFree.length;
   const exemptTotal = tinyExempt.label + tinyExempt.inline + tinyExempt.spacing;
   if (exemptTotal) counts.tinyTargetsExempt = exemptTotal;
+  if (slideCovered.length) counts.coveredTextSlides = slideCovered.length;
   const countsCapped = Object.entries(issues)
     .filter(([, v]) => Array.isArray(v) && v.length >= COLLECT_CAP)
     .map(([k]) => k);
@@ -1591,7 +1652,30 @@ function collectLayoutIssues(options) {
     ...(unfinished.length
       ? { warning: `Отчёт может быть по недорисованной странице: ${unfinished.join('; ')}. Ноль находок тогда ничего не значит — дождитесь загрузки (browser_act wait) и повторите.` }
       : {}),
-    ...(exemptTotal ? { exempt: { tinyTargets: tinyExempt } } : {}),
+    ...(exemptTotal || slideCovered.length
+      ? {
+          exempt: {
+            ...(exemptTotal ? { tinyTargets: tinyExempt } : {}),
+            ...(slideCovered.length
+              ? {
+                  coveredText: {
+                    slides: slideCovered.slice(0, Math.min(shownMax, 10)),
+                    why: 'текст неактивного слайда под другим слоем той же карусели (стопка Swiper creative, задние слайды) — устройство виджета, а не перекрытие',
+                  },
+                }
+              : {}),
+          },
+        }
+      : {}),
+    ...(invisible.count
+      ? {
+          skippedInvisible: {
+            count: invisible.count,
+            examples: invisible.examples,
+            note: `Пропущено ${invisible.count} невидимых текстовых элементов (opacity: 0 у самого элемента или у предка) — контраст и перекрытие для них не проверялись. Обычно это reveal-анимация, ещё не отыгравшая: число находок тогда зависит от того, докуда прокручена страница. Проверить как в конечном состоянии — layout_audit с revealHidden: true.`,
+          },
+        }
+      : {}),
     ...(countsCapped.length ? { countsCapped: `Сбор остановлен на ${COLLECT_CAP}: ${countsCapped.join(', ')} — настоящее число больше.` } : {}),
     ...(motion ? { motion } : {}),
     ...(ignored.length ? { ignored } : {}),
@@ -1628,7 +1712,7 @@ export const AUDIT_CATEGORIES = [
  * своего предка и мелкие цели, прошедшие по исключению WCAG. Они в ответе ради масштаба, а не как
  * находки.
  */
-export const OUTSIDE_TOTAL = ['boxOverflowClipped', 'contentOverflowFree', 'tinyTargetsExempt'];
+export const OUTSIDE_TOTAL = ['boxOverflowClipped', 'contentOverflowFree', 'tinyTargetsExempt', 'coveredTextSlides'];
 
 /*
  * Выпадение из ряда — подсказка посмотреть глазами, а не дефект: в total, счётчики категорий и
@@ -1638,9 +1722,80 @@ export const OUTSIDE_TOTAL = ['boxOverflowClipped', 'contentOverflowFree', 'tiny
 const ALIGNMENT_NOTE =
   'Подсказки, а не дефекты: однотипные блоки, выпавшие из линии, на которой стоят их соседи. В total и блокеры page_ready не входят. Каждую посмотрите на скриншоте (screenshot с selector из group.parent) и либо поправьте, либо оставьте, если так задумано.';
 
+/*
+ * Проверка как в конечном состоянии: всё с opacity: 0 на время разбора получает opacity: 1 без
+ * перехода, после разбора инлайн-стиль возвращается как был. transform не трогается: сдвиг
+ * reveal-анимации — десятки пикселей, а снятый transform ломал бы честно повёрнутые и
+ * отцентрованные translate блоки.
+ */
+const REVEAL_ATTR = 'data-lt-audit-reveal';
+
+async function revealForAudit(page) {
+  return page
+    .evaluate((attr) => {
+      let count = 0;
+      for (const el of document.body ? document.body.querySelectorAll('*') : []) {
+        const style = getComputedStyle(el);
+        if (style.display === 'none' || Number(style.opacity) !== 0) continue;
+        el.setAttribute(attr, JSON.stringify({
+          opacity: [el.style.getPropertyValue('opacity'), el.style.getPropertyPriority('opacity')],
+          transition: [el.style.getPropertyValue('transition'), el.style.getPropertyPriority('transition')],
+        }));
+        el.style.setProperty('transition', 'none', 'important');
+        el.style.setProperty('opacity', '1', 'important');
+        count += 1;
+      }
+      return count;
+    }, REVEAL_ATTR)
+    .catch(() => 0);
+}
+
+async function restoreAfterAudit(page) {
+  await page
+    .evaluate((attr) => {
+      for (const el of document.querySelectorAll(`[${attr}]`)) {
+        let saved = {};
+        try {
+          saved = JSON.parse(el.getAttribute(attr) || '{}');
+        } catch {
+          /* испорченная пометка — просто снимаем свои значения */
+        }
+        for (const prop of ['opacity', 'transition']) {
+          const [value, priority] = saved[prop] || ['', ''];
+          if (value) el.style.setProperty(prop, value, priority);
+          else el.style.removeProperty(prop);
+        }
+        el.removeAttribute(attr);
+      }
+    }, REVEAL_ATTR)
+    .catch(() => {});
+}
+
 export async function layoutAudit(
   page,
-  { minTarget = 24, contrastRatio = 4.5, maxItems = 50, categories = null, include = null, exclude = null, frozen = false, inkMargin = 8, overlapIgnore = null, ignore = null, alignment = true } = {},
+  { minTarget = 24, contrastRatio = 4.5, maxItems = 50, categories = null, include = null, exclude = null, frozen = false, inkMargin = 8, overlapIgnore = null, ignore = null, alignment = true, revealHidden = false } = {},
+) {
+  const revealed = revealHidden ? await revealForAudit(page) : 0;
+  let report;
+  try {
+    report = await collect(page, { minTarget, contrastRatio, maxItems, categories, include, exclude, frozen, inkMargin, overlapIgnore, ignore, alignment });
+  } finally {
+    if (revealed) await restoreAfterAudit(page);
+  }
+  if (revealHidden) {
+    report.revealedHidden = {
+      count: revealed,
+      note: revealed
+        ? `${revealed} элементов с opacity: 0 проверены как в конечном состоянии (opacity: 1 на время разбора, потом возвращено). Положение — текущее: сдвиг reveal-анимации (transform) не снимался.`
+        : 'Элементов с opacity: 0 на странице нет — проверять как в конечном состоянии было нечего.',
+    };
+  }
+  return report;
+}
+
+async function collect(
+  page,
+  { minTarget, contrastRatio, maxItems, categories, include, exclude, frozen, inkMargin, overlapIgnore, ignore, alignment },
 ) {
   const report = await page.evaluate(collectLayoutIssues, {
     minTarget,

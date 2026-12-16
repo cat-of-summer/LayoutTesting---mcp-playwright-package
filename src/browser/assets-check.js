@@ -12,6 +12,14 @@
  *   старую версию;
  * - bustRoute — до следующего перехода дописывать случайный параметр к своим CSS и JS страницы,
  *   чтобы пробить такой кэш, не трогая сервер.
+ *
+ * Dev-серверы (Vite, Astro) здесь не проверяются вовсе. Отзыв с Astro-сайта: каждый переход
+ * помечал устаревшими global.scss, auto-fonts.css, entrypoint тулбара и стиль Logo.astro, хотя
+ * ничего не устарело. Dev-сервер отдаёт по адресу с параметром другое тело по устройству:
+ * ?t=, ?v=, ?import, ?astro&type=style — это разные модули, а не разные версии одного файла. А
+ * bustAssets на таком сервере ломал виртуальные модули: модуль с лишним параметром становится
+ * второй копией со своим состоянием. Поэтому dev-сервер распознаётся (devServerSigns), сверка на
+ * нём не идёт, а перехват не трогает ни виртуальные модули, ни адреса с параметрами модулей.
  */
 import { createHash } from 'node:crypto';
 
@@ -23,6 +31,83 @@ const PARAM = '_lt';
 export const CHECK_HEADERS = { 'cache-control': 'no-cache', 'x-lt-check': 'asset-freshness' };
 
 const hash = (buf) => createHash('sha1').update(buf).digest('hex');
+
+/*
+ * Признаки модульного dev-сервера в адресе: служебные пути Vite и параметры, которыми он
+ * различает модули. Адрес с ними — модуль, а не файл, и случайный параметр меняет его смысл.
+ */
+const DEV_PATH = /^\/@(vite|id|fs|react-refresh|vite-plugin|astro)\b|\/node_modules\/\.vite\/|\/__x00__|^\/virtual:|\/@vite\/client/;
+const DEV_QUERY = new Set(['t', 'import', 'direct', 'raw', 'url', 'inline', 'worker', 'sharedworker', 'html-proxy', 'used', 'astro']);
+const HMR_PATH = /\/__webpack_hmr|\/_next\/webpack-hmr|\/webpack-dev-server|\/sockjs-node/;
+
+/** Виртуальный модуль или служебный путь dev-сервера: трогать его нельзя ни при каких условиях. */
+export function isVirtualModule(url) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  return DEV_PATH.test(decodeURIComponent(parsed.pathname));
+}
+
+/** Адрес с параметрами модуля: ?t=…, ?v=<хэш> из .vite/deps, ?astro&type=style, ?import. */
+export function hasModuleQuery(url) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  for (const [key, value] of parsed.searchParams) {
+    /* ?t=<Date.now()> — метка HMR у Vite; короткое ?t=5 бывает и версией файла. */
+    if (key === 't' ? /^\d{12,}$/.test(value) : DEV_QUERY.has(key) || /^lang\./.test(key)) return true;
+  }
+  /* ?v=1a2b3c4d — хэш оптимизированных зависимостей Vite; ?v=5.2 у WordPress — версия файла. */
+  const v = parsed.searchParams.get('v');
+  return Boolean(v && /^[0-9a-f]{8}$/.test(v) && parsed.pathname.includes('/node_modules/'));
+}
+
+/**
+ * Распознать dev-сервер по тому, что уже есть на руках: адреса запросов перехода, исходный HTML
+ * документа и его заголовки. Ответ — { kind, signs } или null; signs — до пяти улик, чтобы вывод
+ * было чем проверить.
+ */
+export function devServerSigns({ urls = [], html = '', headers = null } = {}) {
+  const signs = [];
+  let kind = null;
+  const add = (sign, k) => {
+    if (signs.length < 5 && !signs.includes(sign)) signs.push(sign);
+    if (k && kind !== 'astro') kind = k;
+  };
+  for (const url of urls) {
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      continue;
+    }
+    const pathname = decodeURIComponent(parsed.pathname);
+    if (pathname.startsWith('/@vite/client')) add('/@vite/client', 'vite');
+    else if (pathname.startsWith('/@id/')) add('/@id/', 'vite');
+    else if (pathname.startsWith('/@fs/')) add('/@fs/', 'vite');
+    else if (pathname.includes('/node_modules/.vite/')) add('node_modules/.vite', 'vite');
+    if (parsed.searchParams.has('astro') || pathname.includes('/node_modules/astro/') || pathname.includes('/dev-toolbar/')) add('модули Astro', 'astro');
+    if (parsed.searchParams.has('t') && /^\d{12,}$/.test(parsed.searchParams.get('t') || '')) add('?t=<время> у модуля', 'vite');
+    if (parsed.searchParams.has('import') || parsed.searchParams.has('direct')) add('?import у модуля', 'vite');
+    if (HMR_PATH.test(pathname)) add(pathname, 'webpack');
+  }
+  if (html) {
+    if (html.includes('/@vite/client')) add('<script src="/@vite/client"> в документе', 'vite');
+    if (/data-vite-dev-id=/.test(html)) add('<style data-vite-dev-id> в документе', 'vite');
+    if (/astro-dev-toolbar|data-astro-source-file|\/@astro\//.test(html)) add('разметка dev-режима Astro', 'astro');
+  }
+  if (headers) {
+    const powered = `${headers['x-powered-by'] || ''} ${headers.server || ''}`.toLowerCase();
+    if (/vite|astro/.test(powered)) add(`заголовок ${powered.trim()}`, powered.includes('astro') ? 'astro' : 'vite');
+  }
+  return signs.length ? { kind: kind || 'vite', signs } : null;
+}
 
 export function withBuster(url, token = Math.random().toString(36).slice(2, 10)) {
   const next = new URL(url);
@@ -52,6 +137,8 @@ export function ownAssets(entries, pageUrl, limit = MAX_ASSETS) {
       continue;
     }
     if (url.origin !== origin || seen.has(url.href)) continue;
+    /* Модуль dev-сервера с параметром — другой модуль, а не другая версия: сверять нечего. */
+    if (isVirtualModule(url.href) || hasModuleQuery(url.href)) continue;
     seen.add(url.href);
     out.push(url.href);
     if (out.length >= limit) break;
@@ -75,7 +162,14 @@ export async function assetFreshness(request, urls) {
       ]);
       if (!plain.ok() || !fresh.ok()) continue;
       const [a, b] = await Promise.all([plain.body(), fresh.body()]);
-      if (hash(a) !== hash(b)) stale.push({ url, bytes: a.length, freshBytes: b.length });
+      if (hash(a) === hash(b)) continue;
+      /*
+       * Тело, которое меняется от запроса к запросу и по одному адресу (метка времени, nonce,
+       * сборка на лету), — не кэш: второй запрос «как есть» это и показывает.
+       */
+      const again = await request.get(url, { timeout: 5000, headers: CHECK_HEADERS });
+      if (again.ok() && hash(await again.body()) !== hash(a)) continue;
+      stale.push({ url, bytes: a.length, freshBytes: b.length });
     } catch {
       /* Файл недоступен повторно — это не про кэш, молчим. */
     }
@@ -107,18 +201,35 @@ const originOf = (url) => {
  * Свой сайт — origin адреса перехода (target) или текущего адреса страницы: после редиректа
  * или клика по ссылке страница уже на другом.
  */
-export function bustRoute(page, target) {
+export function bustRoute(page, target, { devServer = null } = {}) {
   const token = Math.random().toString(36).slice(2, 10);
   const targetOrigin = originOf(target);
   let hits = 0;
+  let skipped = 0;
+  /*
+   * Dev-сервер, распознанный прошлым переходом или по первому же служебному запросу этого:
+   * /@vite/client стоит в начале head, раньше модулей страницы. С этого момента перехват молчит.
+   */
+  let dev = devServer;
   const handler = async (route, request) => {
     const type = request.resourceType();
     const url = request.url();
     const origin = originOf(url);
     const own = origin && (origin === targetOrigin || origin === originOf(page.url()));
     if ((type !== 'stylesheet' && type !== 'script') || !/^https?:/.test(url) || !own) return route.fallback();
+    if (!dev && (isVirtualModule(url) || hasModuleQuery(url))) dev = devServerSigns({ urls: [url] });
+    /*
+     * Виртуальный модуль, адрес с параметрами модуля (?t=, ?import, ?astro&type=style) и любой
+     * модуль dev-сервера идут как есть: лишний параметр делает из модуля вторую копию
+     * (виртуальные модули Astro так и ломались). Версия файла в адресе (?mtime=, ?ver=) — не
+     * модуль: ради неё перехват и написан, nginx держит старое тело и под ?mtime.
+     */
+    if (dev || isVirtualModule(url) || hasModuleQuery(url)) {
+      skipped += 1;
+      return route.fallback();
+    }
     hits += 1;
     return route.fallback({ url: withBuster(url, token) });
   };
-  return { handler, hits: () => hits };
+  return { handler, hits: () => hits, skipped: () => skipped, devServer: () => dev };
 }

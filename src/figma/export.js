@@ -10,6 +10,12 @@
  *   - иллюстрацию приходилось вырезать ImageMagick по процентам из CSS. Здесь заливка
  *     кадрируется по imageTransform так же, как в макете.
  *
+ * Растровая заливка отдаётся как исходник, кадрированный по рамке узла. Трансформация узла
+ * (отражение, поворот — у него самого или у предков) и поворот картинки в заливке в файл не
+ * попадают сами: Figma рисует Vector с matrix(-1 0 0 1) зеркально, а выгрузка отдавала картинку
+ * как есть и молчала. Теперь у такой картинки в ответе transform, а applyTransform: true
+ * применяет его к файлу.
+ *
  * Канал тот же, что у снимка: редактор, если в него есть вход (лимита нет), иначе REST. Отказ
  * редактора не роняет выгрузку, а переводит её в REST с пометкой editorFallback.
  */
@@ -21,7 +27,7 @@ import { DIRS } from '../constants.js';
 import { artifactRef, newRunId, runDir, slug } from '../artifacts.js';
 import { round } from './css.js';
 import { getRestClient } from './rest.js';
-import { addRequests, childNodes, ensureNodes, safeId, strip, walk } from './snapshot.js';
+import { addRequests, childNodes, ensureNodes, orientationOf, safeId, strip, walk } from './snapshot.js';
 import { groupRefs, refOf } from './url.js';
 
 const exists = (file) =>
@@ -744,7 +750,93 @@ export function svgOffset(node, svg) {
   return { box, offset: { left: round(dx / 2), top: round(dy / 2), right: round(dx / 2), bottom: round(dy / 2), by: 'size' } };
 }
 
-export async function exportImages(refs, { client = getRestClient(), cacheDir = DIRS.figma, editor = null, scales = [1, 2] } = {}) {
+/* Линейная часть матрицы [[a, c], [b, d]] из поворота (по часовой, градусы) и отражения снимка. */
+export function linearOf({ rotation = 0, flip } = {}) {
+  const rad = (rotation * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const sx = flip === 'x' ? -1 : 1;
+  const sy = flip === 'y' ? -1 : 1;
+  return [
+    [cos * sx, -sin * sy],
+    [sin * sx, cos * sy],
+  ];
+}
+
+const mul = (p, q) => [
+  [p[0][0] * q[0][0] + p[0][1] * q[1][0], p[0][0] * q[0][1] + p[0][1] * q[1][1]],
+  [p[1][0] * q[0][0] + p[1][1] * q[1][0], p[1][0] * q[0][1] + p[1][1] * q[1][1]],
+];
+
+/**
+ * Итоговая ориентация узла в снимке: его матрица, умноженная на матрицы предков до корня снимка.
+ * Отражённая группа отражает и картинку внутри, хотя у самой картинки матрица единичная.
+ */
+export function orientationInSnapshot(snapshot, node) {
+  let m = linearOf(node);
+  for (let up = snapshot.nodes[node.parent]; up; up = snapshot.nodes[up.parent]) m = mul(linearOf(up), m);
+  return orientationOf(m);
+}
+
+/**
+ * Применить ориентацию к готовой картинке. sharp отражает всегда до поворота, а матрица снимка
+ * раскладывается как rotate(θ) · scale(−1) — порядок совпадает.
+ */
+export async function orientImage(buffer, { rotation, flip, imageRotation } = {}) {
+  let pipeline = sharp(buffer);
+  if (flip === 'x') pipeline = pipeline.flop();
+  if (flip === 'y') pipeline = pipeline.flip();
+  const turn = (rotation || 0) + (imageRotation || 0);
+  if (turn % 360) pipeline = pipeline.rotate(turn, { background: { r: 0, g: 0, b: 0, alpha: 0 } });
+  return pipeline.webp({ quality: 90 }).toBuffer();
+}
+
+/**
+ * Ориентация целевых узлов. Снимок с матрицами (канал редактора) отвечает сам, с учётом
+ * предков. Снимок по REST матриц не несёт — без geometry=paths их нет, — и тогда матрицы
+ * спрашиваются отдельно: у редактора абсолютные, у REST собственные узла (предки не учтены).
+ */
+async function orientations(group, targets, { editor, client, requests }) {
+  const out = new Map();
+  const missing = [];
+  for (const target of targets) {
+    if (target.snapshot.transforms) out.set(target.node.id, { ...orientationInSnapshot(target.snapshot, target.node), by: 'snapshot' });
+    else missing.push(target.node.id);
+  }
+  const ids = [...new Set(missing)];
+  if (!ids.length) return { out, unknown: [] };
+  const state = {};
+  try {
+    await withChannels(
+      { editor: editor?.transforms ? editor : null, client, state, fileKey: group.fileKey },
+      async () => {
+        const res = await editor.transforms(group.fileKey, ids);
+        for (const id of ids) {
+          if (!res[id]?.absolute) continue;
+          const images = res[id].images || [];
+          out.set(id, { ...orientationOf(res[id].absolute), by: 'editor', images });
+        }
+      },
+      async () => {
+        const res = await client.fileNodes(group.fileKey, ids, { geometry: true, depth: 1 });
+        requests.tier1 += 1;
+        for (const id of ids) {
+          const doc = res.nodes?.[id]?.document;
+          if (!doc?.relativeTransform) continue;
+          out.set(id, { ...orientationOf(doc.relativeTransform), by: 'rest', ownOnly: true });
+        }
+      },
+    );
+  } catch {
+    /* Матрицы не достались — картинки всё равно выгружаются, а ответ говорит, что ориентация неизвестна. */
+  }
+  return { out, unknown: ids.filter((id) => !out.has(id)) };
+}
+
+export async function exportImages(
+  refs,
+  { client = getRestClient(), cacheDir = DIRS.figma, editor = null, scales = [1, 2], applyTransform = false } = {},
+) {
   const runId = newRunId('figma-images');
   const dir = await runDir(runId);
   const requests = { tier1: 0, tier2: 0 };
@@ -753,6 +845,8 @@ export async function exportImages(refs, { client = getRestClient(), cacheDir = 
   const failed = [];
   const withoutImages = [];
   const byHash = new Map();
+  let oriented = 0;
+  const unknownOrientation = [];
 
   for (const group of groupRefs(refs)) {
     if (!group.nodeIds.length) throw new Error('Для image нужны узлы: ссылка с node-id или запись ключ:id.');
@@ -766,7 +860,7 @@ export async function exportImages(refs, { client = getRestClient(), cacheDir = 
       walk(snapshot, id, (node) => {
         if (node.visible === false) return false;
         const own = node.box ? (node.fills || []).filter((paint) => paint.kind === 'image') : [];
-        own.forEach((paint, fill) => targets.push({ node, paint, fill, fills: own.length }));
+        own.forEach((paint, fill) => targets.push({ node, paint, fill, fills: own.length, snapshot }));
         return true;
       });
       if (targets.length === before) withoutImages.push(refOf(group.fileKey, id));
@@ -805,16 +899,37 @@ export async function exportImages(refs, { client = getRestClient(), cacheDir = 
       );
     }
 
+    const { out: orient, unknown } = await orientations(group, targets, { editor, client, requests });
+    unknownOrientation.push(...unknown.map((id) => refOf(group.fileKey, id)));
+
     for (const { node, paint, fill, fills } of targets) {
       const ref = refOf(group.fileKey, node.id);
+      const o = orient.get(node.id);
+      /* Поворот картинки внутри заливки — у редактора из самого узла, у снимка из краски. */
+      const imageRotation = o?.images?.find((image) => image.ref === paint.ref)?.rotation ?? paint.rotation ?? 0;
+      const transform =
+        (o && (o.rotation || o.flip)) || imageRotation % 360
+          ? strip({
+              rotation: o?.rotation,
+              flip: o?.flip,
+              imageRotation: imageRotation % 360 ? imageRotation : undefined,
+              by: o?.by,
+              ownOnly: o?.ownOnly,
+              css: [o?.rotation ? `rotate(${round(o.rotation)}deg)` : null, o?.flip === 'x' ? 'scaleX(-1)' : o?.flip === 'y' ? 'scaleY(-1)' : null].filter(Boolean).join(' ') || undefined,
+              applied: applyTransform,
+            })
+          : null;
       if (!(await exists(original(paint.ref)))) {
         failed.push({ ref, error: `Нет файла заливки ${paint.ref}: ${errors[paint.ref] || 'не выгрузился'}` });
         continue;
       }
       const source = await sharp(original(paint.ref)).metadata();
       for (const s of scales) {
-        const buffer = await cropImageFill(original(paint.ref), node.box, paint, s);
-        const hash = crypto.createHash('sha1').update(buffer).digest('hex');
+        let buffer = await cropImageFill(original(paint.ref), node.box, paint, s);
+        if (transform && applyTransform) buffer = await orientImage(buffer, { rotation: transform.rotation, flip: transform.flip, imageRotation: transform.imageRotation });
+        if (transform) oriented += 1;
+        /* Одинаковые пиксели с разной ориентацией в макете — разные записи: у каждой свой transform. */
+        const hash = crypto.createHash('sha1').update(buffer).update(JSON.stringify(transform)).digest('hex');
         const known = byHash.get(hash);
         if (known) {
           if (!known.refs.includes(ref)) known.refs.push(ref);
@@ -839,6 +954,7 @@ export async function exportImages(refs, { client = getRestClient(), cacheDir = 
           source: `${source.width}x${source.height}`,
           bytes: buffer.length,
           note,
+          transform: transform || undefined,
           file: artifactRef(file),
         });
         byHash.set(hash, entry);
@@ -846,7 +962,26 @@ export async function exportImages(refs, { client = getRestClient(), cacheDir = 
       }
     }
   }
-  return strip({ runId, images, failed, withoutImages, channel: state.channel, editorFallback: state.fallback, requests });
+  const notes = [];
+  if (oriented) {
+    notes.push(
+      applyTransform
+        ? 'Ориентация из макета применена к файлам (transform.applied): ставьте картинку без своего transform.'
+        : 'У части картинок есть трансформация узла или заливки (transform): Figma рисует их отражёнными или повёрнутыми, а файл отдан как в исходнике. Либо повторите с applyTransform: true — ориентация войдёт в файл, — либо задайте элементу transform из transform.css.',
+    );
+  }
+  if (images.some((image) => image.transform?.ownOnly)) notes.push('Ориентация взята из матрицы самого узла (REST): отражение или поворот предков в ней не учтены.');
+  if (unknownOrientation.length) notes.push(`Ориентацию узлов ${unknownOrientation.join(', ')} узнать не удалось (матрицы не пришли): сверьте картинку с рендером (kind: render).`);
+  return strip({
+    runId,
+    images,
+    failed,
+    withoutImages,
+    channel: state.channel,
+    editorFallback: state.fallback,
+    requests,
+    ...(notes.length ? { transformNote: notes.join(' ') } : {}),
+  });
 }
 
 /*

@@ -105,11 +105,23 @@ export async function installVitalsCollector(page) {
             window.__ltVitals.shifts.push({
               value: Math.round(entry.value * 10000) / 10000,
               at: Math.round(entry.startTime),
-              sources: (entry.sources || []).slice(0, 3).map((s) => {
+              /*
+               * Источник сдвига — узел и его рамка до и после (LayoutShift.sources): CLS одним числом
+               * не говорит, какой блок прыгнул и на сколько.
+               */
+              sources: (entry.sources || []).slice(0, 5).map((s) => {
                 const el = s.node;
-                if (!el || el.nodeType !== 1) return '(нет узла)';
-                const cls = (el.getAttribute('class') || '').split(/\s+/).filter(Boolean)[0];
-                return el.tagName.toLowerCase() + (el.id ? `#${el.id}` : cls ? `.${cls}` : '');
+                const rect = (q) => ({ x: Math.round(q.x), y: Math.round(q.y), w: Math.round(q.width), h: Math.round(q.height) });
+                let node = '(нет узла)';
+                if (el && el.nodeType === 1) {
+                  const cls = (el.getAttribute('class') || '').split(/\s+/).filter(Boolean)[0];
+                  node = el.tagName.toLowerCase() + (el.id ? `#${el.id}` : cls ? `.${cls}` : '');
+                } else if (el && el.nodeType === 3) {
+                  node = `текст "${(el.nodeValue || '').trim().slice(0, 30)}"`;
+                }
+                const from = rect(s.previousRect);
+                const to = rect(s.currentRect);
+                return { node, from, to, dx: to.x - from.x, dy: to.y - from.y };
               }),
             });
           }

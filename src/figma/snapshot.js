@@ -10,7 +10,7 @@
  *
  *   id, parent, type, name, visible (только false), children[]
  *   box {x,y,w,h} — абсолютные координаты; render — видимые границы, если отличаются
- *   rotation — градусы по часовой стрелке, как в CSS
+ *   rotation — градусы по часовой стрелке, как в CSS; flip — x или y, если узел отражён
  *   opacity, blend, clips
  *   layout {mode row|column|grid, gap, crossGap, wrap, padding[t,r,b,l], main, cross, grid}
  *   item {sizingH, sizingV: FIXED|HUG|FILL, absolute, grow, min{w,h}, max{w,h}}
@@ -37,8 +37,9 @@ import { groupRefs, parseFigmaRef, refOf } from './url.js';
  * Номер модели снимка. Поднимается, когда в снимок начинают класть то, чего старые не несут:
  * иначе кэш по неизменной версии файла молча отдавал бы узлы без нового поля — и агент решал бы,
  * что в макете его нет. 2 — гиперссылки текстов (text.link, runs[].link) и рамки предков корня.
+ * 3 — отражение узла (flip) отдельно от поворота, поворот картинки в заливке, признак transforms.
  */
-export const MODEL = 2;
+export const MODEL = 3;
 
 /** Как часто сверять версию файла. Макет редко меняется посреди разбора, а сверка стоит запроса. */
 const META_TTL_MS = 10 * 60 * 1000;
@@ -115,6 +116,7 @@ export function normalizePaint(paint) {
       ref: paint.imageRef,
       scaleMode: paint.scaleMode,
       transform: paint.imageTransform,
+      rotation: paint.rotation ? round(paint.rotation) : undefined,
       opacity: opacity < 1 ? round(opacity, 3) : undefined,
       ...extra,
     });
@@ -284,10 +286,28 @@ function radiusOf(raw) {
  * даёт угол по часовой стрелке, как у CSS rotate().
  */
 function rotationOf(raw) {
-  const m = raw.relativeTransform;
-  if (!m?.[0] || !m?.[1]) return undefined;
-  const deg = round((Math.atan2(m[1][0], m[0][0]) * 180) / Math.PI);
-  return Math.abs(deg) >= 0.5 ? deg : undefined;
+  return orientationOf(raw.relativeTransform).rotation;
+}
+
+/**
+ * Поворот и отражение из матрицы [[a, c, e], [b, d, f]].
+ *
+ * Отражение — отрицательный определитель. Отзыв с вёрстки: Vector с relativeTransform
+ * matrix(-1 0 0 1) Figma рисует зеркально, а снимок называл это поворотом на 180° — то есть
+ * переворотом вверх ногами, — и выгрузка картинки молчала. Матрица с отражением раскладывается как
+ * rotate(θ) · scaleX(-1); отражение с поворотом на 180° — это scaleY(-1).
+ */
+export function orientationOf(m) {
+  if (!m?.[0] || !m?.[1]) return {};
+  const a = m[0][0];
+  const c = m[0][1];
+  const b = m[1][0];
+  const d = m[1][1];
+  const mirrored = a * d - b * c < 0;
+  let deg = round(((mirrored ? Math.atan2(-b, -a) : Math.atan2(b, a)) * 180) / Math.PI);
+  if (deg <= -180) deg += 360;
+  if (mirrored && Math.abs(Math.abs(deg) - 180) < 0.5) return { flip: 'y' };
+  return strip({ rotation: Math.abs(deg) >= 0.5 ? deg : undefined, flip: mirrored ? 'x' : undefined });
 }
 
 function componentOf(raw, context) {
@@ -358,6 +378,7 @@ export function normalizeRestTree(document, context = {}) {
           ? rect(raw.absoluteRenderBounds)
           : undefined,
       rotation: rotationOf(raw),
+      flip: orientationOf(raw.relativeTransform).flip,
       opacity: raw.opacity != null && raw.opacity < 1 ? round(raw.opacity, 3) : undefined,
       blend: raw.blendMode && !['PASS_THROUGH', 'NORMAL'].includes(raw.blendMode) ? raw.blendMode : undefined,
       clips: raw.clipsContent || undefined,
@@ -788,6 +809,8 @@ async function syncFile({ fileKey, nodeIds, wholeFile }, ctx) {
         fetchedAt: meta.checkedAt,
         channel: fetched.channel,
         nodes: normalizeRestTree(entry.document, entry),
+        /* Матрицы узлов пришли: без них (REST без geometry) поворот и отражение неизвестны, а не нулевые. */
+        ...(entry.document.relativeTransform ? { transforms: true } : {}),
       };
       if (fetched.extras) attachExtras(snapshot, fetched.extras);
       const rel = `${meta.version}/${safeId(id)}.json`;

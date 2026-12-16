@@ -1092,6 +1092,34 @@ const GEOMETRY = async (ids) => {
   return JSON.stringify(out);
 };
 
+/*
+ * Матрицы узлов для выгрузки картинок: absoluteTransform — с учётом всех предков, и параметры
+ * растровых заливок. Снимок по REST их не несёт, а отражённую картинку без них не отличить.
+ */
+const TRANSFORMS = async (ids) => {
+  const out = {};
+  for (const id of ids) {
+    try {
+      const node = await figma.getNodeByIdAsync(id);
+      if (!node || !node.absoluteTransform) {
+        out[id] = { error: 'узел не найден' };
+        continue;
+      }
+      const fills = Array.isArray(node.fills) ? node.fills : [];
+      out[id] = {
+        absolute: node.absoluteTransform,
+        relative: node.relativeTransform,
+        images: fills
+          .filter((p) => p.type === 'IMAGE' && p.visible !== false)
+          .map((p) => ({ ref: p.imageHash, scaleMode: p.scaleMode, rotation: p.rotation || 0, transform: p.imageTransform || null })),
+      };
+    } catch (err) {
+      out[id] = { error: String((err && err.message) || err) };
+    }
+  }
+  return JSON.stringify(out);
+};
+
 const IMAGES = async (refs) => {
   const toBase64 = (bytes) => {
     let binary = '';
@@ -1298,6 +1326,7 @@ export const editorScript = (fileKey, expression) => withCopy(fileKey, () => inF
 export const editorDump = (fileKey, ids, { css = false } = {}) => withCopy(fileKey, () => inFile(fileKey, DUMP, { ids, withCss: css }));
 export const editorRender = (fileKey, items) => withCopy(fileKey, () => inFile(fileKey, RENDER, items));
 export const editorGeometry = (fileKey, ids) => withCopy(fileKey, () => inFile(fileKey, GEOMETRY, ids));
+export const editorTransforms = (fileKey, ids) => withCopy(fileKey, () => inFile(fileKey, TRANSFORMS, ids));
 export const editorImages = (fileKey, refs) => withCopy(fileKey, () => inFile(fileKey, IMAGES, refs));
 export const editorPages = (fileKey) => withCopy(fileKey, () => inFile(fileKey, PAGES, null));
 export const editorFind = (fileKey, { query, limit = 30 }) => withCopy(fileKey, () => inFile(fileKey, FIND, { query, limit }));
@@ -1782,6 +1811,7 @@ export const editorChannel = {
   dump: editorDump,
   render: editorRender,
   geometry: editorGeometry,
+  transforms: editorTransforms,
   images: editorImages,
   pages: editorPages,
   find: editorFind,

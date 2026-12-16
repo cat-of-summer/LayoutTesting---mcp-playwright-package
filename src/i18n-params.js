@@ -15,6 +15,8 @@
 import { LANG } from './i18n.js';
 
 const EN = {
+  'opacity: 0 (reveal) — как в конечном состоянии': 'opacity: 0 (reveal) — as in the final state',
+  'Для image: применить transform узла к файлу': 'For image: apply the node transform to the file',
   'Узел: ссылка figma.com или ключ:id. Без него нужен url': 'A node: a figma.com link or key:id. Without it url is required',
   'Без figma: сколько мс снимать. По умолчанию 1500': 'Without figma: how many ms to capture. Default 1500',
   'Без figma: ширина окна, px. По умолчанию 1440': 'Without figma: window width, px. Default 1440',
@@ -28,8 +30,8 @@ const EN = {
   'Что запускает анимацию на странице. По умолчанию click': 'What starts the animation on the page. Default click',
   'Элемент, на котором срабатывает trigger': 'The element the trigger fires on',
   'Вложить контакт-лист первого шага в ответ': 'Embed the contact sheet of the first step in the answer',
-  'Дойти до каждого контрола, дождаться конца анимаций и проверить, что сверху: перекрытые кнопки, блоки поверх шапки, кнопки ряда не на одной линии, текст не по центру':
-    'Go to every control, wait for animations to end and check what lies on top: covered buttons, blocks over the header, row buttons off one line, off-center text',
+  'Дойти до каждого контрола после анимаций и проверить, что сверху: перекрытые кнопки, блоки поверх шапки, ряд кнопок, центровка текста':
+    'Go to every control after animations and check what lies on top: covered buttons, blocks over the header, a button row, text centering',
   'Полный ответ в артефакт, в контекст только счётчики и адрес файла': 'The full answer goes to an artifact, the context gets only counters and the file address',
   'Только расхождения, без ссылок на картинки и пояснений: дешёвая сверка каждой секции. Без mode значит semantic':
     'Only the differences, with no image links or explanations: a cheap check of every section. Without mode it means semantic',
@@ -282,8 +284,8 @@ const EN = {
     'For requests: how many of the most recent entries to show. Default 20',
   'Разово, на этот переход: allow не глушит движение на странице':
     'One-off, for this navigation only: allow leaves the page motion alone',
-  'Разбирать только эти блоки — шапка и подвал иначе набивают счётчики своими находками':
-    'Inspect only these blocks — the header and the footer otherwise pad the counters with their own findings',
+  'Разбирать только эти блоки: шапка и подвал иначе шумят':
+    'Inspect only these blocks: the header and the footer are noise otherwise',
   'Не разбирать эти блоки': 'Skip these blocks',
   'Страница целиком, а не видимая область. По умолчанию true, в живой сессии false':
     'The whole page rather than the visible area. Default true, false in a live session',
@@ -409,7 +411,8 @@ const EN = {
   'Отступ строк от картинки для clearance, px (8)': 'Gap from text lines to the image for clearance, px (8)',
   'Без канала редактора: весь файл одним запросом REST, а не только снятое': 'Without the editor channel: the whole file in one REST request, not only what was synced',
   'Не считать controlOverlaps для этих блоков — намеренные наложения своего UI kit': 'Skip controlOverlaps for these blocks — intentional overlaps of your own UI kit',
-  'save — снимок до правки, compare — после': 'save — a snapshot before the edit, compare — after it',
+  'save — снимок до правки, compare — после, watch — следить duration мс': 'save snapshots before the edit, compare after, watch observes for duration ms',
+  'Для watch: сколько мс следить (3000, до 30000)': 'For watch: how many ms to observe (3000, up to 30000)',
   'Корень снимка; при compare берётся из сохранённого. По умолчанию body': 'The snapshot root; compare takes it from the saved one. body by default',
   'Имя снимка в сессии, по умолчанию default': 'The snapshot name in the session, default by default',
   'Порог сдвига в px, по умолчанию 1': 'The shift threshold in px, 1 by default',

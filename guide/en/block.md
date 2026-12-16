@@ -139,6 +139,10 @@ What to read in the `browser_goto` answer when navigating again to the same addr
 - `staleAssets` — the site own CSS or JS came back different at its address and with a random
   parameter: the stale version is held by a server cache. To check the edit without touching the
   server — `browser_goto` with `bustAssets: true`;
+- `devServer` — the page comes from a Vite or Astro dev server (`/@vite/client`, `/@id/`, `?t=`,
+  `?astro&type=style`). There is no per-address check there: a module with a parameter is a
+  different module, and `staleAssets` would be false; `bustAssets` leaves its modules alone. An
+  invisible edit is cured by HMR or a dev server restart;
 - `retried: 1` — the first attempt hit a refused connection and the second went through: the
   server was coming back up;
 - `recovered` — the session was sitting on a browser error page and this navigation brought it

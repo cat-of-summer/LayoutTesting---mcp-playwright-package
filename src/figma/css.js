@@ -475,7 +475,9 @@ export function nodeCss(node, { parent = null, children = [] } = {}) {
   if (node.clips && !isText) add('overflow', 'hidden');
   /* rotation в снимке уже в смысле CSS — по часовой стрелке; перевод из соглашений Figma делает
      нормализация канала. */
-  if (node.rotation) add('transform', `rotate(${round(node.rotation)}deg)`);
+  /* Отражение — отдельная часть матрицы: rotate(θ) scaleX(-1), а не поворот на 180°. */
+  const turn = [node.rotation ? `rotate(${round(node.rotation)}deg)` : null, node.flip === 'x' ? 'scaleX(-1)' : node.flip === 'y' ? 'scaleY(-1)' : null].filter(Boolean);
+  if (turn.length) add('transform', turn.join(' '));
 
   if (isText) textDecls(add, node);
   return out;

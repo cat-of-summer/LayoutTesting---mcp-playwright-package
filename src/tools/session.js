@@ -178,8 +178,8 @@ export function register(server) {
           .optional()
           .describe(
             t({
-              ru: `Пакет до ${MAX_STEPS} шагов подряд; поля шага — как у вызова, плюс screenshot (name, clip, fullPage, hide, unstick, inline, maxWidth, saveTo), eval и expect (expression), goto (url), reload`,
-              en: `A batch of up to ${MAX_STEPS} steps in a row; step fields are those of the call, plus screenshot (name, clip, fullPage, hide, unstick, inline, maxWidth, saveTo), eval and expect (expression), goto (url), reload`,
+              ru: `До ${MAX_STEPS} шагов подряд: {action, …} с полями вызова и label; action ещё screenshot (name, clip, fullPage, hide, mask, unstick, inline, maxWidth, saveTo), eval и expect (expression), goto (url), reload. Кратко: {screenshot: true}, {eval: "…"}, {goto: url}, {wait: мс}; {action, screenshot: true} — действие и кадр`,
+              en: `Up to ${MAX_STEPS} steps in a row: {action, …} with the call fields and label; action may also be screenshot (name, clip, fullPage, hide, mask, unstick, inline, maxWidth, saveTo), eval and expect (expression), goto (url), reload. Short: {screenshot: true}, {eval: "…"}, {goto: url}, {wait: ms}; {action, screenshot: true} is the action and a frame`,
             }),
           ),
         save: z.string().optional().describe(d('Сохранить steps сценарием под этим именем')),
