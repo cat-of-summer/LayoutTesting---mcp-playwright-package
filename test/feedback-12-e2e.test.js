@@ -70,25 +70,35 @@ test('frames в chromium — screencast с плановыми отметками
     );
     /* Сколько кадров пришлёт компоновщик, зависит от нагрузки машины; хотя бы один — всегда. */
     assert.ok(series.paints >= 1, `кадры пришли: ${JSON.stringify(series.frames)}`);
-    assert.ok(series.frames.some((frame) => frame.image));
+    /* На медленной машине первая отрисовка бывает позже серии: тогда срыв назван, а кадр — в firstPaint. */
+    if (series.frames.some((frame) => frame.image && !frame.previousPage)) assert.ok(true);
+    else {
+      assert.equal(series.cadenceBroken, true);
+      assert.match(series.warning, /Каденс сорван/);
+      assert.ok(series.firstPaint?.image, 'первый настоящий кадр отдан отдельно');
+    }
   } finally {
     await pool.closeAll();
   }
 });
 
+/*
+ * Путь firefox и webkit — цикл снимков — проверяется в chromium с screencast: false: в CI
+ * установлен только chromium, а сессия firefox там падала бы на запуске браузера.
+ */
 test('frames без screencast: сорванный каденс назван с фактическими отметками', options, async () => {
   const pool = await import('../src/browser/pool.js');
   const { captureFrames } = await import('../src/browser/frames.js');
-  const session = await pool.createSession({ browser: 'firefox' });
+  const session = await pool.createSession({});
   try {
     /* Главный поток занят по 700 мс подряд: снимок ждёт отрисовки и опаздывает. */
     const html = `<!doctype html><body><p>busy</p><script>setInterval(()=>{const t=Date.now();while(Date.now()-t<700){}},10)</script></body>`;
-    const series = await captureFrames(session, `data:text/html,${encodeURIComponent(html)}`, { count: 4, stepMs: 100 });
+    const series = await captureFrames(session, `data:text/html,${encodeURIComponent(html)}`, { count: 4, stepMs: 100, screencast: false });
     assert.equal(series.method, 'screenshot');
-    if (series.cadenceBroken) {
-      assert.match(series.warning, /Каденс сорван/);
-      assert.equal(series.timestamps.length, series.frames.filter((frame) => !frame.skipped).length);
-    }
+    assert.equal(series.cadenceBroken, true, `шаг 100 мс при занятом потоке не держится: ${JSON.stringify(series.frames.map((frame) => frame.t))}`);
+    assert.match(series.warning, /Каденс сорван/);
+    assert.equal(series.timestamps.length, series.frames.filter((frame) => !frame.skipped).length);
+    assert.ok(series.timestamps.length + (series.missedFrames || 0) >= series.frames.length - 1, "каждый плановый кадр либо снят с отметкой, либо посчитан как пропущенный");
   } finally {
     await pool.closeAll();
   }

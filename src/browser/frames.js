@@ -129,7 +129,19 @@ async function viaScreencast(session, url, { total, step, dir }) {
         ...(ref.index !== index + 1 ? { sameAs: ref.index } : { image: ref.image }),
       });
     }
-    return { frames, paints: shots.length, commitMs: commit - started };
+    /*
+     * Страница нарисовала себя позже последнего планового момента (холодный dev-сервер): в серии
+     * пусто, но первый настоящий кадр отдаётся отдельно — без него ответ не показал бы ничего.
+     */
+    let firstPaint = null;
+    if (shots.length && !frames.some((frame) => frame.image && !frame.previousPage)) {
+      const first = shots.find((frame) => !written.has(frame)) || shots[0];
+      const at = Math.round(first.at - started);
+      const file = path.join(dir, `first-paint-${at}ms.png`);
+      await fs.writeFile(file, Buffer.from(first.data, 'base64'));
+      firstPaint = { t: at, image: artifactRef(file) };
+    }
+    return { frames, paints: shots.length, commitMs: commit - started, firstPaint };
   } finally {
     cdp.off('Page.screencastFrame', onFrame);
     await cdp.send('Page.stopScreencast').catch(() => {});
@@ -151,21 +163,25 @@ async function viaScreenshots(session, url, { total, step, dir }) {
     /* Следующий кадр — по плану от commit, а не «шаг после прошлого»: иначе опоздание копится. */
     const wait = commit + index * step - Date.now();
     if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-    const at = Date.now() - started;
+    const asked = Date.now() - started;
     /* Снимок бывает невозможен в первые миллисекунды (документ ещё пуст) — это не ошибка серии. */
     const shot = await session.page.screenshot({ type: 'png', timeout: 5000 }).catch(() => null);
+    /* t — когда кадр снят: снимок ждёт отрисовки, и на занятой странице это секунды после запроса. */
+    const at = Date.now() - started;
+    const late = at - asked > step ? { askedAt: asked } : {};
     if (shot) {
       const file = path.join(dir, `frame-${String(index + 1).padStart(2, '0')}-${at}ms.png`);
       await fs.writeFile(file, shot);
-      frames.push({ index: index + 1, t: at, image: artifactRef(file) });
+      frames.push({ index: index + 1, t: at, ...late, image: artifactRef(file) });
     } else {
-      frames.push({ index: index + 1, t: at, skipped: true });
+      frames.push({ index: index + 1, t: at, ...late, skipped: true });
     }
   }
   return { frames, commitMs: commit - started };
 }
 
-export async function captureFrames(session, url, { count = 6, stepMs = 200 } = {}) {
+/* screencast: false — цикл снимков и в chromium: так путь firefox и webkit проверяется там, где установлен один chromium (CI). */
+export async function captureFrames(session, url, { count = 6, stepMs = 200, screencast = true } = {}) {
   const total = Math.max(1, Math.min(FRAMES_MAX, Math.round(count)));
   const step = Math.max(FRAMES_MIN_STEP_MS, Math.round(stepMs));
   const dir = await runDir(newRunId('frames'));
@@ -173,7 +189,7 @@ export async function captureFrames(session, url, { count = 6, stepMs = 200 } = 
   let series = null;
   let method = 'screenshot';
   let fallback = null;
-  if (session.profile?.browser === 'chromium' || !session.profile?.browser) {
+  if (screencast && (session.profile?.browser === 'chromium' || !session.profile?.browser)) {
     try {
       series = await viaScreencast(session, url, { total, step, dir });
       method = 'screencast';
@@ -190,7 +206,13 @@ export async function captureFrames(session, url, { count = 6, stepMs = 200 } = 
    * подряд в первые секунды: главный поток занят.
    */
   const times = series.frames.filter((frame) => !frame.skipped).map((frame) => frame.t);
-  const cadence = cadenceReport(times, step);
+  /*
+   * Срыв — и опоздание снятых кадров, и кадр, который не снялся вовсе (снимок не дождался
+   * отрисовки за 5 с). Первый пропуск — не в счёт: в первые миллисекунды документ ещё пуст.
+   */
+  const missed = series.frames.filter((frame) => frame.skipped && frame.index > 1);
+  const cadence = cadenceReport(series.frames.map((frame) => frame.t), step);
+  if (missed.length) cadence.broken = true;
   const result = {
     count: series.frames.length,
     stepMs: step,
@@ -198,14 +220,16 @@ export async function captureFrames(session, url, { count = 6, stepMs = 200 } = 
     commitMs: series.commitMs,
     ...(series.paints !== undefined ? { paints: series.paints } : {}),
     frames: series.frames,
+    ...(series.firstPaint ? { firstPaint: series.firstPaint } : {}),
     ...(fallback ? { screencastFallback: fallback } : {}),
   };
   if (method === 'screenshot' && cadence.broken) {
     result.cadenceBroken = true;
     result.timestamps = times;
+    if (missed.length) result.missedFrames = missed.length;
     result.warning = t({
-      ru: `Каденс сорван: план — кадр каждые ${step} мс, фактически кадры на ${times.map((ms) => `${(ms / 1000).toFixed(1)} с`).join(' / ')} (опоздание до ${cadence.worstLateMs} мс). Снимок ждёт отрисовки, а главный поток страницы был занят — обычно это dev-сервер, собирающий модули на лету. Промежуточные состояния между этими отметками не сняты.${fallback ? ` Screencast недоступен: ${fallback}.` : ' Ровный шаг даёт screencast — он есть только в chromium.'}`,
-      en: `Cadence broken: the plan was a frame every ${step} ms, actual frames at ${times.map((ms) => `${(ms / 1000).toFixed(1)}s`).join(' / ')} (up to ${cadence.worstLateMs} ms late). A screenshot waits for a paint, and the page main thread was busy — usually a dev server compiling modules on the fly. The states between these marks were not captured.${fallback ? ` Screencast unavailable: ${fallback}.` : ' An even step comes from screencast, which only chromium has.'}`,
+      ru: `Каденс сорван: план — кадр каждые ${step} мс, фактически кадры на ${times.map((ms) => `${(ms / 1000).toFixed(1)} с`).join(' / ') || 'ни одной отметке'} (опоздание до ${cadence.worstLateMs} мс${missed.length ? `, не снято ${missed.length}` : ''}). Снимок ждёт отрисовки, а главный поток страницы был занят — обычно это dev-сервер, собирающий модули на лету. Промежуточные состояния между этими отметками не сняты.${fallback ? ` Screencast недоступен: ${fallback}.` : ' Ровный шаг даёт screencast — он есть только в chromium.'}`,
+      en: `Cadence broken: the plan was a frame every ${step} ms, actual frames at ${times.map((ms) => `${(ms / 1000).toFixed(1)}s`).join(' / ') || 'no mark at all'} (up to ${cadence.worstLateMs} ms late${missed.length ? `, ${missed.length} not captured` : ''}). A screenshot waits for a paint, and the page main thread was busy — usually a dev server compiling modules on the fly. The states between these marks were not captured.${fallback ? ` Screencast unavailable: ${fallback}.` : ' An even step comes from screencast, which only chromium has.'}`,
     });
   }
   /*
