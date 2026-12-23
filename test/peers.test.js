@@ -31,6 +31,11 @@ test('с соседом: peerUrl у артефакта и адрес его ко
 
 test('доступ: пусто - без проверки, иначе токен и Origin', () => {
   assert.equal(accessDenied({}, { token: '', origins: [] }), null);
+  const open = { token: '', origins: [], strict: true };
+  assert.equal(accessDenied({}, open), null, 'curl и агент ходят без Origin');
+  assert.equal(accessDenied({ origin: 'https://evil.example' }, open).status, 403);
+  assert.equal(accessDenied({ origin: 'null' }, open).status, 403, 'фрейм в песочнице');
+  assert.equal(accessDenied({ origin: 'https://ok.example' }, { ...open, origins: ['https://ok.example'] }), null);
   const guard = { token: 's3cret', origins: ['https://ok.example'] };
   assert.equal(accessDenied({}, guard).status, 401);
   assert.equal(accessDenied({ authorization: 'Bearer другой' }, guard).status, 401);

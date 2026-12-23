@@ -103,8 +103,9 @@ async function startHttp() {
     /* Доступ - до любой работы. Регламент и /health открыты: секретов там нет, а заглушка скилла и
        проверка здоровья контейнера заголовков не шлют. */
     if (url.pathname === '/upload' || url.pathname === '/mcp' || url.pathname.startsWith('/mcp/')) {
-      const denied = accessDenied(req.headers);
+      const denied = accessDenied(req.headers, { strict: url.pathname === '/upload' });
       if (denied) {
+        req.resume();
         res.writeHead(denied.status, { 'Content-Type': 'application/json; charset=utf-8', ...denied.headers });
         res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32000, message: denied.message }, id: null }));
         return;
