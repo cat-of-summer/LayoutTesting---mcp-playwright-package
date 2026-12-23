@@ -30,7 +30,7 @@
 | Не знаю, что отсюда скачивать | раздел `assets` у `figma_spec`: `plan` — готовые списки для экспорта |
 | Нужна иконка | `figma_export` с `kind: "svg"` по id узла |
 | Иконки на странице чёрные | `monochrome: true` в ответе экспорта — задать `color` обёртки из поля `color` |
-| Нужно фото | `figma_export` с `kind: "image"` и `scale: 2` |
+| Нужно фото | `figma_export` с `kind: "original"` (исходник) или `"placed"` (кадр как в макете) |
 | Фигура с картинкой-заливкой, обрезкой, поворотом | `figma_export` с `kind: "render"` |
 | Экспорт отказал: «no visible layers» | скрытый слой — повторить с показом скрытых |
 | Тяжёлый PNG | `image_convert` в WebP |

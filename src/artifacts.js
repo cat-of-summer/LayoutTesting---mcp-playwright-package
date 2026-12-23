@@ -31,6 +31,9 @@ export function onArtifactsChanged(fn) {
   return () => changeListeners.delete(fn);
 }
 
+/** Сколько слушателей живо: столько же, сколько открытых подключений. Для тестов. */
+export const artifactListeners = () => changeListeners.size;
+
 function notifyChanged() {
   for (const fn of changeListeners) {
     try {
@@ -108,6 +111,7 @@ export function artifactRef(absPath) {
     uri: rel === null ? null : `lt://artifacts/${rel}`,
     url: publicUrl(absPath),
     internalUrl: internalUrl(absPath),
+    ...(CONFIG.peerBaseUrl && rel !== null ? { peerUrl: `${CONFIG.peerBaseUrl}/${rel}` } : {}),
   };
 }
 
@@ -126,6 +130,7 @@ export function siteRef(absPath) {
     uri: `lt://sites/${rel}`,
     url: `${CONFIG.publicBaseUrl}/sites/${rel}`,
     internalUrl: `${CONFIG.internalBaseUrl}/sites/${rel}`,
+    ...(CONFIG.peerBaseUrl ? { peerUrl: `${CONFIG.peerBaseUrl}/sites/${rel}` } : {}),
   };
 }
 

@@ -73,6 +73,10 @@ export const FIGMA = {
   apiBase: (process.env.FIGMA_API_BASE || 'https://api.figma.com').replace(/\/+$/, ''),
   /** auto — канал редактора включается, когда есть чем войти; off — только REST. */
   editor: (process.env.FIGMA_EDITOR || 'auto').toLowerCase(),
+  /** Сколько дней держать старые версии и рендеры в кэше макетов; 0 - не чистить. */
+  cacheDays: Number(process.env.LT_FIGMA_CACHE_DAYS ?? 30),
+  /** Сколько дней держать старые версии и рендеры в кэше макетов; 0 - не чистить. */
+  cacheDays: Number(process.env.LT_FIGMA_CACHE_DAYS ?? 30),
   editorIdleMs: Number(process.env.FIGMA_EDITOR_IDLE_MS || 10 * 60 * 1000),
   /*
    * Простой, после которого закрывается вкладка с "горячим" файлом: его открытие стоило дорого

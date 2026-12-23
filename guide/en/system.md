@@ -124,11 +124,12 @@ components from earlier tasks. Matches against the project's classes and variabl
 |---|---|---|
 | Rectangle, bar, gradient, circle | CSS (`kind: css`) | no file needed, scales for free |
 | Icon, logo, pictogram | `figma_export kind: "svg"` | a vector, colored by `currentColor` |
-| Photo, illustration, screenshot | `figma_export kind: "image"` | a raster fill of the node |
-| A vector with an image fill, a rotated crop, a mask | `figma_export kind: "render"` | neither svg nor image returns the result |
+| Photo, illustration, screenshot: the file itself | `figma_export kind: "original"` | the source with no cropping or recompression, `uses[].css` tells how it sits in the design |
+| An image exactly in the frame of the design | `figma_export kind: "placed"` | cropped to the node frame, ready to insert without cropping |
+| A vector with an image fill, a rotated crop, a mask | `figma_export kind: "render"` | neither svg nor placed returns the result |
 
 > **The third case matters.** The wheat half of the hero was a vector with a shaped edge and an
-> image inside it. As `svg` it arrives without the image, as `image` — as a rectangular frame
+> image inside it. As `svg` it arrives without the image, as `placed` — as a rectangular frame
 > without the shaped edge. The right answer is `kind: "render"`. Until that was understood, the
 > hero was cut by a straight vertical border instead of a curve.
 
@@ -161,9 +162,17 @@ figma_export(figma: [ids of the specific nodes], kind: "svg")
 ## 4.6 Raster images
 
 ```
-figma_export(figma: [nodes], kind: "image", scale: 2)
+figma_export(figma: [nodes], kind: "original")   → the source file of the image
+figma_export(figma: [nodes], kind: "placed")     → the image cropped as in the design
 ```
 
+- **Which one to take.** `original` when the markup does the cropping: `object-fit`, different
+  proportions on mobile and desktop, a zoomable gallery, an animated GIF. `placed` when the frame
+  was chosen by hand in the design (`scaleMode: CROP`) and is the same at every width. In doubt take
+  `original`: it can be cropped later, while what was cut off cannot be restored.
+- **`placed` never exceeds the source.** The 2x scale is capped by the source size, and `note` says
+  so; an explicit `scale` stretches. `by: "render"` means Figma drew the node together with its
+  radius or opacity: do not repeat them in CSS.
 - **Deduplicated by content.** 48 fills collapsed into 18 files; `refs` lists every node where an
   image is used — which is immediately a map of what goes where.
 - **`scaleMode`** (`FILL`, `STRETCH`, `FIT`) hints at `object-fit`.

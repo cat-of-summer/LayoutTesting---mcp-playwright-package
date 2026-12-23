@@ -11,11 +11,14 @@ import { CONFIG, DIRS } from '../config.js';
 import { siteRef } from '../artifacts.js';
 import {
   createSession,
-  closeSession,
   getSession,
+  joinSession,
+  leaveSession,
   listEvicted,
-  resolveSessionId,
   listSessions,
+  sameSiteSessions,
+  sameUrl,
+  sanitizeUrl,
   gotoAndSettle,
   motionFacts,
   takeNavigationSince,
@@ -46,8 +49,8 @@ export function register(server) {
     {
       title: t({ ru: 'Открыть браузер', en: "Open browser" }),
       description: t({
-        ru: 'Создаёт сессию браузера с заданными условиями просмотра и, если передан url, сразу переходит на страницу. Возвращает sessionId для остальных инструментов.',
-        en: "Creates a browser session with the given viewing conditions and, if a url is passed, navigates to it right away. Returns a sessionId used by every other session-based tool. Viewing conditions cover engine, viewport, dark mode, RTL, zoom, forced colors, DPR, locale and access (basic auth, headers, host mapping).",
+        ru: 'Создаёт сессию браузера с заданными условиями просмотра и, если передан url, сразу переходит на страницу. Возвращает sessionId для остальных инструментов. share: true подключает к уже открытой вкладке того же сайта и бережёт память.',
+        en: "Creates a browser session with the given viewing conditions and, if a url is passed, navigates to it right away. Returns a sessionId used by every other session-based tool. Viewing conditions cover engine, viewport, dark mode, RTL, zoom, forced colors, DPR, locale and access (basic auth, headers, host mapping). share: true attaches to an already open tab of the same site and saves memory.",
       }),
       inputSchema: {
         url: z.string().optional(),
@@ -55,10 +58,31 @@ export function register(server) {
         keepAlive: z
           .boolean()
           .optional()
-          .describe(d('Не закрывать по простою; забытая дольше LT_SESSION_KEEPALIVE_IDLE_MS (2 ч) закроется сама')),
+          .describe(d('Не закрывать по простою; забытая на 2 ч закроется сама')),
+        share: z
+          .boolean()
+          .optional()
+          .describe(d('К открытой вкладке этого сайта вместо своей')),
       },
     },
-    async ({ url, keepAlive, ...profile }) => {
+    async ({ url, keepAlive, share, ...profile }) => {
+      const twins = url ? sameSiteSessions(url, profile) : [];
+      if (share && !url) throw new Error('share ищет открытую вкладку по сайту: передайте url.');
+      if (share && twins.length) {
+        const { session, participantId } = joinSession(twins[0], { keepAlive });
+        const current = session.page.url();
+        return json({
+          sessionId: participantId,
+          shared: { participants: session.members.size, url: sanitizeUrl(current) },
+          profile: session.profile,
+          sharedNote:
+            'Вкладка общая: вызовы участников идут по очереди, а чужие изменения видны в ответах полем sharedPage. ' +
+            'sessionId - ваш, browser_close отключает только вас.' +
+            /* Уводить чужую страницу молча нельзя: другой участник мог остановиться посреди сценария. */
+            (sameUrl(current, url) ? '' : ` Открыта другая страница этого сайта; ${url} не загружен, чтобы не сбить работу. Переход - browser_goto.`),
+          ...motionFacts(session),
+        });
+      }
       const session = await createSession(profile, { keepAlive });
       const result = {
         sessionId: session.id,
@@ -78,6 +102,12 @@ export function register(server) {
       /* Сказать сразу, а не ошибкой посреди работы: сессия, у которой агент ушёл писать код или
          гонять свой скрипт, закрывалась по простою, а про keepAlive он узнавал уже из ошибки. */
       if (!session.keepAlive) result.idle = idleNote();
+      if (twins.length) {
+        result.sameSite = {
+          sessions: twins.map((s) => ({ sessionId: s.id, url: sanitizeUrl(s.page.url()), idleMs: Date.now() - s.lastUsedMs })),
+          note: 'Этот сайт с теми же условиями уже открыт. Если отдельная вкладка не нужна, закройте эту и откройте с share: true - память стенда общая на всех.',
+        };
+      } else if (share) result.shareNote = 'Подключаться не к чему: такой вкладки нет, открыта своя. Другие подключатся к ней с share: true.';
       if (url) result.navigation = await gotoAndSettle(session, url);
       /* Без адреса заморозка всё равно задана сессией — сказать о ней сразу, а не на первом переходе. */
       if (!url && (profile.animations ?? session.profile.animations) !== 'allow') {
@@ -148,7 +178,7 @@ export function register(server) {
         files: z
           .array(z.string())
           .optional()
-          .describe(d('Для upload: пути к файлам относительно рабочего каталога стенда')),
+          .describe(d('Для upload: http(s), lt://artifacts/… или путь в каталоге стенда')),
         button: z.enum(BUTTONS).optional().describe(d('Для down и up: кнопка мыши вместо клавиши')),
         x: z.number().optional().describe(d('Точка для click, tap, drag: от угла элемента при selector, иначе страницы. Для scroll — смещение')),
         y: z.number().optional().describe(d('То же по вертикали')),
@@ -457,7 +487,7 @@ export function register(server) {
       }),
       inputSchema: { sessionId: z.string() },
     },
-    async ({ sessionId }) => json({ closed: await closeSession(resolveSessionId(sessionId)) }),
+    async ({ sessionId }) => json(await leaveSession(sessionId)),
   );
 
   server.registerTool(

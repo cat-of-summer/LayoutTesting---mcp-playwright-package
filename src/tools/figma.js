@@ -27,15 +27,16 @@ import { channelAdvice, chooseCopyTeam, fileAccess, rememberTeam } from '../figm
 import { progressServer } from '../figma/progress.js';
 import { BUILTIN, buildExpression, listScripts, loadScript, removeScript, saveScript } from '../figma/scripts.js';
 import { MISSING as UI_MISSING, parsePanel } from '../figma/ui.js';
-import { exportImages, exportRender, exportSvg } from '../figma/export.js';
+import { exportImages, exportOriginals, exportRender, exportSvg } from '../figma/export.js';
 import { cssItems, outlineLines, textItems, unresolvedOf, usedVariables } from '../figma/inspect.js';
 import { assetInventory } from '../figma/assets.js';
 import { getRestClient } from '../figma/rest.js';
-import { addRequests, childNodes, ensureNode, ensureNodes, findNode, frameIndex, pathOf, rankHits, readMeta, searchCached, searchRestDocument, strip, syncFigma, knownSnapshots, MODEL as SNAPSHOT_MODEL } from '../figma/snapshot.js';
+import { addRequests, childNodes, ensureNode, ensureNodes, findNode, frameIndex, freshNode, pathOf, rankHits, readMeta, searchCached, searchRestDocument, strip, syncFigma, knownSnapshots, MODEL as SNAPSHOT_MODEL } from '../figma/snapshot.js';
 import { compareHover, diffVariants, isStateVariant, pairSiblings, pickPair, stateBase } from '../figma/variants.js';
 import { hoverStyleDiff } from '../checks/interaction.js';
 import { groupRefs, parseFigmaRef, refOf } from '../figma/url.js';
-import { diffSnapshots, fetchVersions, parseMoment, pickVersions, snapshotAt } from '../figma/history.js';
+import { diffSnapshots, fetchVersions, parseMoment, pickVersions, snapshotAt, storedBefore } from '../figma/history.js';
+import { DEFAULT_CURSOR, readMark, setMark } from '../figma/marks.js';
 import { loadProject, projectSummary } from '../figma/project.js';
 import { expandRefs, findRoute, frameForPage, isNodeRef, parseRoute, readRoutes, saveRoute } from '../figma/routes.js';
 import { compareCopies, copiesInHits, copiesNote, COPIES_HINT } from '../figma/duplicates.js';
@@ -137,6 +138,12 @@ export async function compactReply(kind, result, head = {}) {
 }
 
 /** Строка рендера без четырёх адресов на каждую часть: адрес ресурса и число частей. */
+const diffLists = (changes, limit) => ({
+  added: changes.added.slice(0, 40),
+  removed: changes.removed.slice(0, 40),
+  changed: capped(changes.changed, { limit: limit ?? 60, offset: 0 }),
+});
+
 export const compactRender = (render) =>
   strip({
     ref: render.ref,
@@ -1976,48 +1983,64 @@ export function register(mcp) {
     {
       title: t({ ru: 'История макета', en: 'Design history' }),
       description: t({
-        ru: 'Что менялось в макете за период: версии файла (автосохранения и именованные — кто и когда), комментарии за период и, с diff, разница узла между началом и концом периода — добавлено, удалено, тексты, размеры, краска, раскладка. Шаг истории — версия, а не отдельное действие: Figma отдельных действий наружу не отдаёт. Только канал REST.',
-        en: 'What changed in the design over a period: file versions (autosaves and named ones — who and when), comments over the period and, with diff, the node difference between the start and the end of the period — added, removed, texts, sizes, paint, layout. The history step is a version, not an individual action: Figma does not expose individual actions. REST channel only.',
+        ru: 'Что менялось в макете за период: версии файла (автосохранения и именованные — кто и когда), комментарии за период и, с diff, разница узла между началом и концом периода — добавлено, удалено, тексты, размеры, краска, раскладка. Шаг истории — версия, а не отдельное действие: Figma отдельных действий наружу не отдаёт. since: "last" — только правки с прошлой отметки, mark ставит новую.',
+        en: 'What changed in the design over a period: file versions (autosaves and named ones — who and when), comments over the period and, with diff, the node difference between the start and the end of the period — added, removed, texts, sizes, paint, layout. The history step is a version, not an individual action: Figma does not expose individual actions. since: "last" — only the edits after the last mark, mark puts a new one.',
       }),
       inputSchema: {
         figma: z.string().describe(d('Файл или узел: ссылка figma.com или запись ключ:id')),
-        since: z.string().optional().describe(d('Начало периода: 2026-09-20 или 2026-09-20T15:30:00Z. По умолчанию семь дней назад')),
+        since: z.string().optional().describe(d('Начало: 2026-09-20, 2026-09-20T15:30:00Z или last — с прошлой отметки. По умолчанию семь дней назад')),
+        mark: z.boolean().optional().describe(d('Поставить отметку на текущем состоянии')),
+        cursor: z.string().optional().describe(d('Имя отметки — имя проекта')),
         until: z.string().optional().describe(d('Конец периода в том же виде. По умолчанию сейчас')),
         diff: z
           .boolean()
           .optional()
-          .describe(d('Сравнить узел на начало и конец периода. Нужен узел; стоит два запроса tier 1, у места View/Collab — из двадцати в месяц')),
+          .describe(d('Сравнить узел на начало и конец периода; без отметки — до двух запросов tier 1')),
         refresh: z.boolean().optional().describe(d('Спросить Figma заново, а не взять список из кэша на 5 минут')),
         limit: z.number().optional().describe(d('Сколько строк или записей показать')),
         offset: z.number().optional().describe(d('С какой записи продолжить: значение из подсказки note')),
       },
     },
-    async ({ figma, since, until, diff = false, refresh = false, limit, offset = 0 }) => {
+    async ({ figma, since, until, diff: diffAsked = false, mark = false, cursor, refresh = false, limit, offset = 0 }) => {
       const { fileKey, nodeId } = parseFigmaRef(figma);
+      /* До первого запроса: правка, сделанная во время вызова, попадёт в следующий период, а не потеряется. */
+      const startedAt = new Date().toISOString();
+      const cursorName = cursor?.trim() || DEFAULT_CURSOR;
+      if (mark && until) throw new Error('mark ставит отметку на текущем состоянии: until с ним не сочетается.');
+      const last = since === 'last' ? await readMark(fileKey, cursorName, nodeId) : null;
+      const diff = diffAsked || Boolean(last?.snapshot);
       if (diff && !nodeId) throw new Error('diff сравнивает узел: нужна ссылка с node-id или запись ключ:id.');
       const client = getRestClient();
       const requests = { tier1: 0, tier2: 0, tier3: 0 };
       const to = parseMoment(until, { end: true });
-      const from = parseMoment(since) ?? (to ?? Date.now()) - 7 * 24 * 60 * 60 * 1000;
+      const from = (since === 'last' ? (last ? Date.parse(last.at) : null) : parseMoment(since)) ?? (to ?? Date.now()) - 7 * 24 * 60 * 60 * 1000;
       if (to !== null && to < from) throw new Error('until раньше since.');
       const period = { since: new Date(from).toISOString(), until: to === null ? null : new Date(to).toISOString() };
 
-      const history = await fetchVersions(fileKey, { since: from, client, refresh });
+      /* Со снимком в отметке разница узла считается и без списка версий: отказ REST её не отменяет. */
+      let historyError = null;
+      const orElse = (fallback) => (err) => {
+        if (!last?.snapshot) throw err;
+        historyError = err.message;
+        return fallback;
+      };
+      const history = await fetchVersions(fileKey, { since: from, client, refresh: refresh || since === 'last' }).catch(orElse({ versions: [], requests: 0 }));
       requests.tier2 += history.requests;
       const versions = history.versions.filter((v) => Date.parse(v.at) >= from && (to === null || Date.parse(v.at) <= to));
 
       /* Комментарии — те же, что у figma_comments, но за период и вместе с закрытыми: закрытие
          треда тоже событие. С узлом — только его поддерево. */
-      const data = await fetchComments(fileKey, { client, refresh });
+      const data = await fetchComments(fileKey, { client, refresh }).catch(orElse({ comments: [], fromCache: true }));
       if (!data.fromCache) requests.tier2 += 1;
       const own = [];
       let nodeMissing = null;
+      let current = null;
       if (nodeId) {
         /* Узла может уже не быть в макете — история как раз и нужна, чтобы узнать, куда он делся. */
         try {
-          const { found, requests: spent } = await ensureNodes(fileKey, [nodeId], { client, editor: editorChannel });
-          addRequests(requests, spent);
-          own.push({ snapshot: found.get(nodeId).snapshot, rootId: nodeId, ref: refOf(fileKey, nodeId) });
+          current = await freshNode(fileKey, nodeId, { client, editor: editorChannel });
+          addRequests(requests, current.requests);
+          own.push({ snapshot: current.snapshot, rootId: nodeId, ref: refOf(fileKey, nodeId) });
         } catch (err) {
           nodeMissing = err.message;
         }
@@ -2034,6 +2057,17 @@ export function register(mcp) {
         file: fileKey,
         ...(nodeId ? { node: refOf(fileKey, nodeId) } : {}),
         period,
+        ...(since === 'last' || mark
+          ? {
+              cursor: {
+                name: cursorName,
+                ...(last ? { from: last.at, scope: last.scope } : {}),
+                ...(since === 'last' && !last ? { note: 'Отметки с таким именем ещё нет: показаны последние семь дней. Поставьте её с mark: true.' } : {}),
+                ...(last?.scope === 'file' && nodeId ? { note: 'Отметка стоит на файле, а не на узле: время известно, а снимка узла для бесплатной разницы нет.' } : {}),
+              },
+            }
+          : {}),
+        ...(historyError ? { historyError: `Версии и комментарии не получены, ниже только разница узла: ${historyError}` } : {}),
         ...(nodeMissing ? { nodeMissing: `${nodeMissing} Комментарии узла без его снимка не отобрать; diff покажет, когда он пропал.` } : {}),
         versions: capped(versions, { limit: limit ?? 30, offset }),
         comments: capped(comments, { limit: limit ?? 30, offset }),
@@ -2044,13 +2078,28 @@ export function register(mcp) {
 
       if (diff) {
         const pick = pickVersions(history.versions, { since: from, until: to });
-        if (!pick.base) {
+        if (last?.snapshot && to === null) {
+          /* Разница с отметкой: обе стороны уже есть, к Figma ходить незачем. */
+          out.diff = {
+            base: { mark: cursorName, at: last.at, ...(last.version ? { id: last.version } : {}) },
+            head: { current: true },
+            ...(current?.staleNote ? { headNote: current.staleNote } : {}),
+            ...(current ? diffLists(diffSnapshots(last.snapshot, current.snapshot, nodeId, { fileKey }), limit) : { error: 'Узла в файле больше нет или он недоступен - см. nodeMissing.' }),
+          };
+        } else if (!pick.base) {
           out.diff = { error: 'У файла нет ни одной версии в истории — сравнивать не с чем.' };
         } else if (!pick.head) {
           out.diff = { error: 'До конца периода у файла не было ни одной версии.' };
         } else {
-          const before = await snapshotAt(fileKey, nodeId, pick.base.id, { client });
-          const after = await snapshotAt(fileKey, nodeId, pick.head.id, { client });
+          let approx = null;
+          const before = await snapshotAt(fileKey, nodeId, pick.base.id, { client }).catch(async (err) => {
+            const stored = await storedBefore(fileKey, nodeId, from);
+            if (!stored) throw err;
+            approx = `Версию ${pick.base.id} Figma не отдала (${err.message}). Сравнение идёт со снимком стенда от ${stored.fetchedAt}: правки между ними приписаны периоду.`;
+            return { snapshot: stored, requests: 0 };
+          });
+          /* Текущее состояние уже снято выше, вторым запросом его брать не надо. */
+          const after = pick.head.current && current ? { snapshot: current.snapshot, requests: 0 } : await snapshotAt(fileKey, nodeId, pick.head.id, { client });
           requests.tier1 += before.requests + after.requests;
           const head = pick.head.current ? { current: true } : { id: pick.head.id, at: pick.head.at, by: pick.head.by };
           const base = { id: pick.base.id, at: pick.base.at, by: pick.base.by };
@@ -2061,16 +2110,24 @@ export function register(mcp) {
               error: !before.snapshot ? 'На начало периода этого узла в файле не было: он добавлен позже.' : 'На конец периода узла в файле нет: он удалён.',
             };
           } else {
-            const changes = diffSnapshots(before.snapshot, after.snapshot, nodeId, { fileKey });
             out.diff = {
               base,
               head,
+              ...(approx ? { approx } : {}),
               ...(pick.baseIsOldest ? { baseNote: 'Версии на начало периода нет: сравнение идёт с самой ранней известной.' } : {}),
-              added: changes.added.slice(0, 40),
-              removed: changes.removed.slice(0, 40),
-              changed: capped(changes.changed, { limit: limit ?? 60, offset: 0 }),
+              ...diffLists(diffSnapshots(before.snapshot, after.snapshot, nodeId, { fileKey }), limit),
             };
           }
+        }
+      }
+
+      /* Последним: вызов, упавший на полпути, отметку не сдвигает - иначе правки пропали бы непрочитанными. */
+      if (mark) {
+        if (nodeId && (!current || current.staleNote)) {
+          out.cursor.markError = `Отметка не поставлена: свежего снимка узла нет. ${nodeMissing || current?.staleNote || ''}`.trim();
+        } else {
+          const placed = await setMark(fileKey, cursorName, { nodeId, snapshot: current?.snapshot, at: startedAt, version: current?.snapshot?.version ?? history.versions[0]?.id ?? null });
+          out.cursor.marked = placed.at;
         }
       }
 
@@ -2314,21 +2371,21 @@ export function register(mcp) {
     {
       title: t({ ru: 'Выгрузка из макета', en: 'Export from the design' }),
       description: t({
-        ru: 'Файлы из макета в артефакты с постоянными ссылками: render — PNG узла, высокие кадры режутся на читаемые части, страница Figma — плиткой; svg — иконки с currentColor или контур заливки; image — растровые заливки, кадрированные как в макете, с transform узла. Файл открыт только на просмотр — выгрузка кнопкой Export интерфейса Figma.',
-        en: 'Files from the design into artifacts with permanent links: render — a PNG of a node, tall frames cut into readable parts, a Figma page as tiles; svg — icons with currentColor or a fill outline; image — raster fills cropped as in the design, with the node transform. A view-only file is exported with the Export button of the Figma interface.',
+        ru: 'Файлы из макета в артефакты с постоянными ссылками: render — PNG узла, высокие кадры режутся на читаемые части, страница Figma — плиткой; svg — иконки с currentColor или контур заливки; original — исходники картинок байт в байт, с CSS кадрирования; placed — картинки как стоят в макете: обрезанные, в размере рамки. Файл открыт только на просмотр — выгрузка кнопкой Export интерфейса Figma.',
+        en: 'Files from the design into artifacts with permanent links: render — a PNG of a node, tall frames cut into readable parts, a Figma page as tiles; svg — icons with currentColor or a fill outline; original — image sources byte for byte, with the cropping CSS; placed — images as they sit in the design: cropped, at the frame size. A view-only file is exported with the Export button of the Figma interface.',
       }),
       inputSchema: {
         figma: refsSchema,
         kind: z
-          .enum(['render', 'svg', 'image'])
+          .enum(['render', 'svg', 'original', 'placed', 'image'])
           .optional()
-          .describe(d('render (по умолчанию) — PNG узла; svg — векторы и иконки; image — растровые заливки, кадрированные как в макете')),
+          .describe(d('render (по умолчанию); image — то же, что placed')),
         scale: z
           .number()
           .min(0.5)
           .max(4)
           .optional()
-          .describe(d('Масштаб 0.5–4. Для render по умолчанию подбирается под читаемую ширину около 1000px, для image — 1 и 2')),
+          .describe(d('Масштаб 0.5–4. Для render по умолчанию подбирается под читаемую ширину около 1000px, для placed — 1 и 2')),
         clip: z
           .object({ x: z.number(), y: z.number(), width: z.number(), height: z.number() })
           .optional()
@@ -2343,7 +2400,7 @@ export function register(mcp) {
           .optional()
           .describe(d('Для svg: fill — контур заливки без обводки')),
         dropBackground: z.boolean().optional().describe(d('Для svg трейса растра: убрать светлую подложку кадра')),
-        applyTransform: z.boolean().optional().describe(d('Для image: применить transform узла к файлу')),
+        applyTransform: z.boolean().optional().describe(d('Для placed: применить transform узла к файлу')),
         channel: z
           .enum(['auto', 'ui'])
           .optional()
@@ -2352,6 +2409,7 @@ export function register(mcp) {
       },
     },
     async ({ figma, kind = 'render', scale, clip, inline = false, parts = 'auto', geometry = 'render', dropBackground = false, applyTransform = false, channel = 'auto', compact = false }) => {
+      const raster = ['original', 'placed', 'image'].includes(kind);
       const reply = async (res) =>
         json(
           compact
@@ -2363,7 +2421,7 @@ export function register(mcp) {
             : res,
         );
       if (channel === 'ui') {
-        if (kind === 'image') throw new Error('Канал ui выгружает только render и svg: исходники заливок кнопка Export не отдаёт.');
+        if (raster) throw new Error('Канал ui выгружает только render и svg: исходники заливок кнопка Export не отдаёт.');
         return json(await runUiExport(figma, { kind, scale: scale ?? 1 }));
       }
       const options = { client: getRestClient(), editor: editorChannel };
@@ -2373,12 +2431,13 @@ export function register(mcp) {
         try {
           return await run();
         } catch (err) {
-          if (kind === 'image' || clip) throw err;
+          if (raster || clip) throw err;
           throw await withUiHint(err, parseFigmaRef(figma[0]).fileKey, { exporting: true });
         }
       };
       if (kind === 'svg') return reply(await viaUi(async () => withBudget(await exportSvg(figma, { ...options, geometry, dropBackground }))));
-      if (kind === 'image') return reply(await withBudget(await exportImages(figma, { ...options, scales: scale ? [scale] : [1, 2], applyTransform })));
+      if (kind === 'original') return reply(await withBudget(await exportOriginals(figma, options)));
+      if (raster) return reply(await withBudget(await exportImages(figma, { ...options, scales: scale ? [scale] : [1, 2], upscale: Boolean(scale), applyTransform })));
 
       if (clip && figma.length !== 1) throw new Error('clip относится к одному узлу: передайте ровно одну ссылку.');
       const result = await viaUi(async () => withBudget(await exportRender(figma, { ...options, scale, clip, parts })));

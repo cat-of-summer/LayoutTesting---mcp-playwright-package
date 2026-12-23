@@ -101,6 +101,9 @@ export function rendererVerdict(renderer, mode = 'auto') {
   return { ok: true };
 }
 
+/** Через сколько повторить пробу, которая сорвалась, а не ответила отказом. */
+export const GPU_RETRY_MS = 15 * 60 * 1000;
+
 /** Рендерер WebGL в запущенном браузере, null - WebGL нет. */
 export async function probeRenderer(browser, timeoutMs = 20000) {
   const page = await browser.newPage();
@@ -164,12 +167,15 @@ export function resetGpuState() {
  * start - чем запускать: по умолчанию engine.launch, для редактора Figma - launchPersistentContext
  * с профилем на диске. Проба и откат те же: у BrowserContext есть и newPage, и close.
  */
-export async function launchWithGpu(engine, baseArgs, { plan = gpuPlan(), probe = probeRenderer, start = (opts) => engine.launch(opts) } = {}) {
+export async function launchWithGpu(engine, baseArgs, { plan = gpuPlan(), probe = probeRenderer, start = (opts) => engine.launch(opts), now = () => Date.now() } = {}) {
   if (!plan.use) {
     state = { status: 'off', reason: plan.reason };
     return start({ args: baseArgs });
   }
-  if (state?.status === 'fallback') return start({ args: baseArgs });
+  /* Ответ "видеокарты нет" окончателен до перезапуска, а зависшая проба - нет: на загруженной
+     машине браузер не успевал ответить, и редактор оставался без видеокарты до перезапуска. */
+  const retry = state?.retryAfterMs && now() - Date.parse(state.checkedAt) >= state.retryAfterMs;
+  if (state?.status === 'fallback' && !retry) return start({ args: baseArgs });
 
   const args = [...baseArgs, ...plan.args];
   const env = Object.keys(plan.env).length ? { ...process.env, ...plan.env } : undefined;
@@ -193,7 +199,7 @@ export async function launchWithGpu(engine, baseArgs, { plan = gpuPlan(), probe 
     }
     state = { status: 'fallback', renderer: renderer || null, reason: verdict.reason, checkedAt: new Date().toISOString() };
   } catch (err) {
-    state = { status: 'fallback', reason: `запуск с видеокартой упал: ${String(err?.message || err).split('\n')[0]}`, checkedAt: new Date().toISOString() };
+    state = { status: 'fallback', reason: `запуск с видеокартой упал: ${String(err?.message || err).split('\n')[0]}`, checkedAt: new Date(now()).toISOString(), retryAfterMs: GPU_RETRY_MS };
   }
   await browser?.close().catch(() => {});
   return start({ args: baseArgs });

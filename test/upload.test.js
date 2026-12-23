@@ -34,7 +34,7 @@ test('сырое тело: имя из ?name, расширение по наст
   assert.equal((await loadSource(files[0].src)).meta.width, 64, 'src из ответа принимается image_convert');
 });
 
-test('multipart с несколькими файлами и отбраковкой не-картинки', async () => {
+test('multipart с несколькими файлами: не картинка принимается со своим расширением', async () => {
   const form = new FormData();
   form.append('file', new Blob([png], { type: 'image/png' }), 'a.png');
   form.append('file', new Blob([png], { type: 'image/png' }), 'a.png');
@@ -42,14 +42,19 @@ test('multipart с несколькими файлами и отбраковко
   const res = await fetch(base, { method: 'POST', body: form });
   assert.equal(res.status, 200);
   const body = await res.json();
-  assert.deepEqual(body.files.map((f) => f.name), ['a.png', 'a-2.png'], 'одинаковые имена не затирают друг друга');
-  assert.equal(body.rejected.length, 1);
-  assert.match(body.rejected[0].error, /не картинка/);
+  assert.deepEqual(body.files.map((f) => f.name), ['a.png', 'a-2.png', 'notes.txt'], 'одинаковые имена не затирают друг друга');
+  assert.equal(body.files[2].format, null);
+  await assert.rejects(loadSource(body.files[2].src), /не картинка/, 'image_convert по-прежнему берёт только картинки');
 });
 
-test('ни одной картинки — 415', async () => {
-  const res = await fetch(base, { method: 'POST', body: 'hello' });
-  assert.equal(res.status, 415);
+test('файл без имени и имя с точкой впереди', async () => {
+  const names = [];
+  for (const query of ['', '?name=.env']) {
+    const res = await fetch(`${base}${query}`, { method: 'POST', body: 'hello' });
+    assert.equal(res.status, 200);
+    names.push((await res.json()).files[0].name);
+  }
+  assert.deepEqual(names, ['upload.bin', 'env.bin'], 'файл с точкой впереди nginx не отдал бы');
 });
 
 test('больше потолка — 413, и по заявленной длине, и по факту чтения', async () => {

@@ -86,7 +86,7 @@ function renderReason(snapshot, node, vectorish) {
   if (fill && node.isMask) return 'узел-маска с растровой заливкой: обрезку файл не унесёт';
   if (fill && node.rotation) return 'повёрнутая растровая заливка: поворот в CSS-кадрировании не выражается';
   if (fill && isCropped(fill) && rotatedCrop(fill.transform)) {
-    return 'кадрирование с поворотом: exportImages отдаст заполнение по cover, а не то, что в макете';
+    return 'кадрирование с поворотом: в CSS оно не выражается';
   }
   if (vectorish && hasGradient(node)) return 'градиент в иконке: normalizeSvg его потеряет';
   if (vectorish && hasBlur(node)) return 'размытие в иконке: в svg его нет';
@@ -226,6 +226,7 @@ export function assetInventory(snapshot, rootId, { limit = 60 } = {}) {
   const note = [
     'kind: render — догадка, а не факт: Figma не сообщает, что узел не выражается в svg. У каждой такой записи стоит why — проверьте её, прежде чем тратить запрос.',
     counts.svg ? 'У svg стоит color — цвет заливки вектора: одноцветная иконка приходит с currentColor, и это значение задаётся в CSS обёртки, иначе иконка чёрная.' : null,
+    counts.image ? 'image выгружается двумя способами: kind: "original" - исходный файл без обрезки, kind: "placed" - обрезанный как в макете.' : null,
     duplicates.length ? 'Дубли сведены по источнику (imageRef, геометрия вектора). После выгрузки авторитет — refs у figma_export: он сводит по содержимому готового файла и может разойтись с этим списком.' : null,
     items.some((item) => item.dedup === 'byName') ? 'У части векторов в снимке нет геометрии, и они сведены по имени с размером: одинаково названные разные иконки такой ключ спутает.' : null,
   ]

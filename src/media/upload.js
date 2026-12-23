@@ -1,5 +1,5 @@
 /**
- * Загрузка картинки на стенд: POST /upload.
+ * Загрузка файла на стенд: POST /upload. Картинка идёт в image_convert, любой файл - в browser_act upload.
  *
  * Стенд в контейнере не видит файлов проекта на хосте, а гнать картинку через MCP нечем:
  * base64 в параметре инструмента — это мегабайты в ответе модели. Поэтому файл отдаётся стенду
@@ -19,10 +19,10 @@ import { SourceError, imageMeta, readCapped } from './source.js';
 
 const EXT = { jpeg: 'jpg', png: 'png', webp: 'webp', avif: 'avif', gif: 'gif', tiff: 'tiff', svg: 'svg', heif: 'heic' };
 
-const USAGE = `Загрузка картинки на стенд для image_convert:
+const USAGE = `Загрузка файла на стенд - картинки для image_convert, любого файла для browser_act upload:
   curl -F file=@hero.jpg ${CONFIG.publicBaseUrl}/upload
   curl --data-binary @hero.jpg "${CONFIG.publicBaseUrl}/upload?name=hero.jpg"
-В ответе src — его и передают в image_convert.
+В ответе src — его и передают в image_convert или в files у browser_act.
 `;
 
 function send(res, status, body) {
@@ -32,9 +32,12 @@ function send(res, status, body) {
 
 /** Имя файла на стенде: латиница и кириллица из исходного имени, расширение — по настоящему формату. */
 function fileName(original, format, taken) {
-  const stem = slug(path.basename(original || '', path.extname(original || ''))) || 'upload';
-  let name = `${stem}.${EXT[format] || format}`;
-  for (let i = 2; taken.has(name); i += 1) name = `${stem}-${i}.${EXT[format] || format}`;
+  const own = path.extname(original || '');
+  /* Не картинка остаётся при своём расширении. Точка впереди закрыла бы файл правилом nginx. */
+  const ext = format ? EXT[format] || format : slug(own.slice(1)) || 'bin';
+  const stem = slug(path.basename(original || '', own)).replace(/^\.+/, '') || 'upload';
+  let name = `${stem}.${ext}`;
+  for (let i = 2; taken.has(name); i += 1) name = `${stem}-${i}.${ext}`;
   taken.add(name);
   return name;
 }
@@ -103,36 +106,24 @@ export async function handleUpload(req, res, url) {
     return;
   }
 
-  /* Проверка до записи: каталог прогона не заводится ради одного текстового файла. */
   const accepted = [];
-  const rejected = [];
-  for (const part of parts) {
-    try {
-      accepted.push({ ...part, meta: await imageMeta(part.buffer, part.name || 'файл') });
-    } catch (err) {
-      rejected.push({ name: part.name || null, error: err.message });
-    }
-  }
-  if (!accepted.length) {
-    send(res, 415, { error: 'Ни одной картинки среди загруженного.', rejected });
-    return;
-  }
+  for (const part of parts) accepted.push({ ...part, meta: await imageMeta(part.buffer).catch(() => null) });
 
   const dir = await runDir(newRunId('upload'));
   const taken = new Set();
   const files = [];
   for (const { name, buffer, meta } of accepted) {
-    const file = path.join(dir, fileName(name, meta.format, taken));
+    const file = path.join(dir, fileName(name, meta?.format, taken));
     await fs.writeFile(file, buffer);
     const ref = artifactRef(file);
     files.push({
       name: path.basename(file),
-      format: meta.format,
-      size: meta.width && meta.height ? `${meta.width}x${meta.pages > 1 ? meta.pageHeight : meta.height}` : null,
+      format: meta?.format ?? null,
+      size: meta?.width && meta.height ? `${meta.width}x${meta.pages > 1 ? meta.pageHeight : meta.height}` : null,
       bytes: buffer.length,
       src: ref.uri,
       url: ref.url,
     });
   }
-  send(res, 200, { files, ...(rejected.length ? { rejected } : {}), next: 'Передайте src в image_convert.' });
+  send(res, 200, { files, next: 'src - для image_convert (только картинки: у них есть format) и для files в browser_act upload.' });
 }

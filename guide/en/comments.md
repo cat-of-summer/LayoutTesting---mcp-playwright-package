@@ -31,6 +31,12 @@ figma_comments(frames)   → requirements that are not in the design itself
 figma_history(node)      → what changed in the design over a period (since the last handoff), field by field with diff: true
 ```
 
+**Edits since the previous time come from a mark.** When you start or hand off a frame, put a mark:
+`figma_history(node, mark: true, cursor: "<project name>")`. When you return to it,
+`figma_history(node, since: "last", cursor: "<project name>")` shows only what the designer changed
+after it and spends nothing of the monthly limit. Put a new mark once the edits are carried over into
+the markup: doing it earlier means losing sight of them.
+
 **Comments are read before building.** They are the only channel where requirements like "JS
 hover animation here, like on the reference site" or "we are not doing this block yet" live. The
 tool works through REST only; a missing token → `figma_status` with `action: token`, and only if

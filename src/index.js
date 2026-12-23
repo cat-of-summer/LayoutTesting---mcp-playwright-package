@@ -1,17 +1,20 @@
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
+import { accessDenied } from './access.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CONFIG } from './config.js';
 import { createServer } from './server.js';
 import { resolveSelection, vocabulary } from './tools/groups.js';
-import { closeAll } from './browser/pool.js';
+import { closeAll, forgetClient } from './browser/pool.js';
 import { ensureDirs } from './artifacts.js';
 import { handleUpload } from './media/upload.js';
 import { handleGuideRoute } from './guide-http.js';
 import { handleHandoffRoute } from './browser/handoff.js';
 import { currentImageTag } from './update.js';
 import { usageLog } from './usage/log.js';
+import { pruneFigmaCache } from './figma/prune.js';
+import { createMcpSessions, setMcpSessions } from './mcp-sessions.js';
 
 const arg = (name, fallback) => {
   const hit = process.argv.find((a) => a.startsWith(`--${name}=`));
@@ -59,7 +62,30 @@ async function startHttp() {
    * Сессия MCP -> транспорт и подпись набора, под которым она открыта. Браузеры переживают
    * переподключение агента.
    */
-  const sessions = new Map();
+  const sessions = createMcpSessions({
+    idleMs: CONFIG.mcpIdleMs,
+    max: CONFIG.mcpMaxSessions,
+    onClose: (id, entry, reason) => {
+      forgetClient(id);
+      usageLog.record({
+        event: 'session_close',
+        mcpSession: id,
+        standVersion: currentImageTag() ?? 'unknown',
+        toolset: entry.key,
+        reason,
+      });
+    },
+  });
+  setMcpSessions(sessions);
+  setInterval(() => sessions.sweep().catch(() => {}), CONFIG.sessionSweepMs || 60000).unref();
+
+  /* Не сразу: старт стенда и без того упирается в диск. Дальше - раз в сутки. */
+  const prune = () => pruneFigmaCache().then(
+    (freed) => freed.bytes && process.stderr.write(`[figma] кэш: освобождено ${Math.round(freed.bytes / 1024 / 1024)} МБ\n`),
+    (err) => process.stderr.write(`[figma] кэш не вычищен: ${err.message}\n`),
+  );
+  setTimeout(prune, 5 * 60 * 1000).unref();
+  setInterval(prune, 24 * 60 * 60 * 1000).unref();
 
   const httpServer = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
@@ -72,6 +98,17 @@ async function startHttp() {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true, sessions: sessions.size, at: new Date().toISOString() }));
       return;
+    }
+
+    /* Доступ - до любой работы. Регламент и /health открыты: секретов там нет, а заглушка скилла и
+       проверка здоровья контейнера заголовков не шлют. */
+    if (url.pathname === '/upload' || url.pathname === '/mcp' || url.pathname.startsWith('/mcp/')) {
+      const denied = accessDenied(req.headers);
+      if (denied) {
+        res.writeHead(denied.status, { 'Content-Type': 'application/json; charset=utf-8', ...denied.headers });
+        res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32000, message: denied.message }, id: null }));
+        return;
+      }
     }
 
     /*
@@ -144,26 +181,28 @@ async function startHttp() {
         return;
       }
 
+      /* Сессию закрыл стенд (простой) или он перезапущен. 404 - требование спецификации: по нему
+         клиент открывает новую сессию сам, а на 400 вызовы падали бы до ручного переподключения. */
+      if (sessionId && !known) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32001, message: 'Session not found' }, id: null }));
+        return;
+      }
+
       let transport = known?.transport ?? null;
       if (!transport) {
         transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => randomUUID(),
-          onsessioninitialized: (id) => sessions.set(id, { transport, key: selection.key }),
+          onsessioninitialized: (id) => sessions.add(id, { transport, key: selection.key }),
         });
         transport.onclose = () => {
-          if (!transport.sessionId) return;
-          sessions.delete(transport.sessionId);
-          usageLog.record({
-            event: 'session_close',
-            mcpSession: transport.sessionId,
-            standVersion: currentImageTag() ?? 'unknown',
-            toolset: selection.key,
-          });
+          if (transport.sessionId) sessions.drop(transport.sessionId, 'client');
         };
         const server = await createServer({ selection });
         await server.connect(transport);
       }
 
+      if (known) res.on('close', sessions.begin(sessionId));
       await transport.handleRequest(req, res);
     } catch (err) {
       process.stderr.write(`[mcp] ошибка запроса: ${err.stack || err.message}\n`);

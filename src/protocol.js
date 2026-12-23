@@ -22,7 +22,7 @@ import {
 import { getProfile, saveEphemeralProfile } from './browser/profiles.js';
 import { usageLog, usageLogged, sessionFields } from './usage/log.js';
 import { withClient } from './browser/client.js';
-import { expiryWarning, peekSession } from './browser/pool.js';
+import { expiryWarning, inTurn, peekSession } from './browser/pool.js';
 import { navigationErrorHint } from './browser/response.js';
 
 /**
@@ -263,10 +263,12 @@ export function installProtocolPatches(mcp, { toolset = null, standVersion = nul
           request,
           withConnectionHint(
             request,
-            await usageLogged(ctx, request, extra, () => logged(request, () => foldLegacyConditions(request, extra, originalCall)), {
-              log,
-              legacyKeys: legacyKeysOf(request),
-            }),
+            await onSharedPage(ctx, request, () =>
+              usageLogged(ctx, request, extra, () => logged(request, () => foldLegacyConditions(request, extra, originalCall)), {
+                log,
+                legacyKeys: legacyKeysOf(request),
+              }),
+            ),
           ),
         ),
       ),
@@ -294,6 +296,15 @@ export function withConnectionHint(request, result) {
   if (!UNREACHABLE.test(message) || /host\.docker\.internal/.test(message)) return result;
   const hint = navigationErrorHint('ECONNREFUSED', url);
   return hint ? { ...result, content: [...result.content, { type: 'text', text: hint }] } : result;
+}
+
+/** Очередь к общей вкладке и пометка, кто менял её между вызовами этого агента. */
+async function onSharedPage(ctx, request, call) {
+  const { name, arguments: args } = request?.params ?? {};
+  /* Отключиться можно и посреди чужого долгого вызова. */
+  if (name === 'browser_close') return call();
+  const { result, shared } = await inTurn(args?.sessionId, name, ctx.client()?.name, call);
+  return shared ? appendNote(result, JSON.stringify({ sharedPage: shared })) : result;
 }
 
 /**

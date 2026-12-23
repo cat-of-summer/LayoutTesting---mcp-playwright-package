@@ -7,6 +7,7 @@
  */
 
 import net from 'node:net';
+import { CONFIG } from '../config.js';
 import { lookup } from 'node:dns/promises';
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '0.0.0.0', '[::1]']);
@@ -22,6 +23,18 @@ const REFUSED = /ERR_CONNECTION_REFUSED|ERR_NAME_NOT_RESOLVED|NS_ERROR_CONNECTIO
 
 /** Отказ соединения или неразрешённое имя — то, к чему есть что подсказать. */
 export const isRefused = (message) => REFUSED.test(String(message));
+
+/** Сервер, поднятый внутри соседнего стенда: ни localhost, ни хост к нему не ведут. */
+function toolchainHint(target) {
+  if (!CONFIG.toolchainUrl) return '';
+  const peer = new URL(target.toString());
+  try {
+    peer.hostname = new URL(CONFIG.toolchainUrl).hostname;
+  } catch {
+    return '';
+  }
+  return ` Сервер запущен инструментами toolchain (exec, run_code) - он в их контейнере: ${peer.toString()}, слушать на 0.0.0.0.`;
+}
 
 export function navigationErrorHint(message, url) {
   if (!isRefused(message)) {
@@ -40,13 +53,15 @@ export function navigationErrorHint(message, url) {
       `Стенд работает в контейнере: ${parsed.hostname} внутри него — сам стенд, а не машина человека. ` +
       `Dev-сервер с хоста открывайте как ${target.toString()}, а сам сервер поднимайте на 0.0.0.0 ` +
       '(vite --host, astro dev --host 0.0.0.0, next dev -H 0.0.0.0). Vite и Astro без server.allowedHosts ' +
-      "с 'host.docker.internal' ответят 403. Проект в общей docker-сети — по имени его контейнера."
+      "с 'host.docker.internal' ответят 403. Проект в общей docker-сети — по имени его контейнера." +
+      toolchainHint(target)
     );
   }
   if (parsed.hostname === 'host.docker.internal') {
     return (
       `На ${parsed.host} никто не отвечает: сервер не запущен либо слушает только 127.0.0.1 — ` +
-      'снаружи контейнера его так не видно. Поднимите его на 0.0.0.0.'
+      'снаружи контейнера его так не видно. Поднимите его на 0.0.0.0.' +
+      toolchainHint(parsed)
     );
   }
   return null;

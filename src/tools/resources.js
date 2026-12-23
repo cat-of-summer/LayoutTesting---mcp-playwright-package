@@ -262,7 +262,7 @@ export function register(server, ctx = {}) {
    * уведомление на каждую страницу — это шум, который клиент честно отработает.
    */
   let pending = null;
-  onArtifactsChanged(() => {
+  const unsubscribe = onArtifactsChanged(() => {
     if (pending) return;
     pending = setTimeout(() => {
       pending = null;
@@ -270,5 +270,14 @@ export function register(server, ctx = {}) {
     }, 2000);
     pending.unref?.();
   });
+  /* Подписка живёт на модуле и держит сервер: без отписки закрытое подключение оставалось в
+     памяти до перезапуска стенда, по два мегабайта каждое. */
+  const protocol = server.server;
+  const onclose = protocol.onclose;
+  protocol.onclose = () => {
+    unsubscribe();
+    clearTimeout(pending);
+    onclose?.();
+  };
 }
 

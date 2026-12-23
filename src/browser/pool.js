@@ -24,6 +24,7 @@ import { scriptTampering } from '../checks/settled.js';
 import { t } from '../i18n.js';
 import { currentClient } from './client.js';
 import { launchWithGpu } from './gpu.js';
+import { memoryLimits, usedMemory } from './memory.js';
 
 const ENGINES = { chromium, firefox, webkit };
 
@@ -51,6 +52,7 @@ const REASONS = {
   contextClosed: 'контекст браузера закрыт снаружи',
   disconnected: 'браузер отключился',
   closed: 'закрыта через browser_close',
+  memory: 'закрыта, чтобы освободить память: стенд выше порога LT_MEMORY_SOFT_MB, а к сессии давно не обращались',
   timeout: 'операция внутри сессии зависла и была оборвана',
 };
 
@@ -181,6 +183,12 @@ async function launchPersistent(profile, { dir, args: extra = [] }) {
   const args = [...chromiumArgs(hostResolverRules(profile.hostMap)), ...extra];
   const start = (launch) => chromium.launchPersistentContext(dir, { ...opts, ...launch });
   return profile.gpu ? launchWithGpu(chromium, args, { start }) : start({ args });
+}
+
+function release(key) {
+  const left = (opening.get(key) || 0) - 1;
+  if (left > 0) opening.set(key, left);
+  else opening.delete(key);
 }
 
 async function newContext(browser, profile) {
@@ -374,7 +382,7 @@ function sessionGone(id) {
   if (past.reason === 'idle' || past.reason === 'maxAge') {
     parts.push('Для долгой работы, когда между проверками пишется код, открывайте сессию с keepAlive: true — простой её не закроет.');
   }
-  if (past.reason === 'lru') {
+  if (past.reason === 'lru' || past.reason === 'memory') {
     parts.push('Логин переносится без повторного входа: browser_storage export в живой сессии, затем browser_open со storageState.');
   }
   return new Error(parts.join(' '));
@@ -501,20 +509,81 @@ async function makeRoom() {
   return info;
 }
 
+/** Сколько сессий сейчас открывается на браузере: процесс уже выдан, а в sessions её ещё нет. */
+const opening = new Map();
+/** С какого момента браузер никому не нужен. */
+const unusedSince = new Map();
+
 /**
  * Браузер, на который не смотрит ни одна сессия.
  *
- * Закрываем только заведённые под hostMap: на каждый набор правил разрешения имён нужен свой
- * процесс, и такие копятся по одному на стенд за vhost. Базовые движки оставляем жить — их
- * почти наверняка попросят снова, а старт webkit стоит секунд.
+ * Заведённый под hostMap закрываем сразу: на каждый набор правил разрешения имён нужен свой
+ * процесс, и такие копятся по одному на стенд за vhost. Базовый движок ждёт LT_BROWSER_IDLE_MS -
+ * его часто просят снова, а старт webkit стоит секунд; now: true не ждёт (нужна память).
  */
-async function reapBrowsers() {
+async function reapBrowsers({ now = false } = {}) {
   const inUse = new Set([...sessions.values()].map((s) => s.browserKey));
+  let closed = 0;
   for (const [key, browser] of [...browsers]) {
-    if (inUse.has(key) || !key.includes('|')) continue;
+    if (inUse.has(key) || opening.get(key)) {
+      unusedSince.delete(key);
+      continue;
+    }
+    if (!key.includes('|') && !now) {
+      if (!unusedSince.has(key)) unusedSince.set(key, Date.now());
+      if (!CONFIG.browserIdleMs || Date.now() - unusedSince.get(key) < CONFIG.browserIdleMs) continue;
+    }
+    unusedSince.delete(key);
     browsers.delete(key);
+    closed += 1;
     await browser.close().catch(() => {});
   }
+  return closed;
+}
+
+/** Последние уборки по памяти - для stand_info: что закрыто и сколько это дало. */
+const reclaimed = [];
+export const reclaimLog = () => reclaimed.slice();
+
+const megabytes = (bytes) => Math.round(bytes / 1024 / 1024);
+
+/**
+ * Освободить память, если стенд выше порога.
+ *
+ * Порядок: браузеры без сессий, затем по одной давно простаивающие сессии. Сессию, к которой
+ * обращались в окне активности, и сессии внутренних прогонов не трогаем; keepAlive - только
+ * когда forced, то есть без этого не открыть новую: обычная уборка обещание keepAlive держит.
+ *
+ * Возвращает занятое после уборки и пороги, либо null, если порог не действует.
+ */
+export async function relieveMemory({ forced = false, used = usedMemory, limits = memoryLimits, settleMs = 500 } = {}) {
+  const bounds = await limits();
+  let bytes = bounds ? await used() : null;
+  if (bytes === null) return null;
+  if (bytes < bounds.soft) return { bytes, ...bounds };
+
+  const before = bytes;
+  const closed = [];
+  const remeasure = async () => {
+    /* Процессы отдают память не в момент close, а чуть позже. */
+    await new Promise((resolve) => setTimeout(resolve, settleMs));
+    bytes = await used();
+  };
+  const browsersClosed = await reapBrowsers({ now: true });
+  if (browsersClosed) await remeasure();
+  while (bytes >= bounds.soft) {
+    const victim = pickVictim([...sessions.values()].filter((s) => forced || !s.keepAlive), currentClient());
+    if (!victim) break;
+    closed.push({ id: victim.id, url: safeUrl(victim) });
+    await closeSession(victim.id, 'memory');
+    await reapBrowsers({ now: true });
+    await remeasure();
+  }
+  if (browsersClosed || closed.length) {
+    reclaimed.push({ at: new Date().toISOString(), beforeMb: megabytes(before), afterMb: megabytes(bytes), browsers: browsersClosed, sessions: closed });
+    if (reclaimed.length > 10) reclaimed.shift();
+  }
+  return { bytes, ...bounds };
 }
 
 async function sweep() {
@@ -525,6 +594,7 @@ async function sweep() {
     if (close) await closeSession(session.id, close);
   }
   await reapBrowsers();
+  await relieveMemory();
 }
 
 let sweeper = null;
@@ -542,8 +612,27 @@ function startSweeper() {
  * persistent: { dir, args } - контекст с профилем на диске (см. launchPersistent): кэш и куки
  * переживают закрытие сессии и перезапуск стенда. Только для внутренних сессий.
  */
-export async function createSession(profileInput = {}, { owned = null, keepAlive = false, persistent = null } = {}) {
+export async function createSession(profileInput = {}, options = {}) {
+  /* Уборка не должна закрыть процесс между его выдачей и появлением сессии в списке. */
+  const held = { key: null };
+  try {
+    return await openSession(profileInput, options, held);
+  } finally {
+    if (held.key) release(held.key);
+  }
+}
+
+async function openSession(profileInput, { owned = null, keepAlive = false, persistent = null }, held) {
   const displaced = await makeRoom();
+  if (!owned) {
+    const memory = await relieveMemory({ forced: true });
+    if (memory && memory.bytes >= memory.hard) {
+      throw new Error(
+        `Стенду не хватает памяти: занято ${megabytes(memory.bytes)} МБ при пределе ${megabytes(memory.hard)}, а простаивающих сессий не осталось. ` +
+          'Закройте ненужные через browser_close (список - browser_sessions, память по процессам - stand_info) или поднимите LT_MEMORY_SOFT_MB.',
+      );
+    }
+  }
   const profile = normalizeProfile(profileInput);
   const launch = { gpu: Boolean(profile.gpu) };
   let browserKey;
@@ -555,6 +644,8 @@ export async function createSession(profileInput = {}, { owned = null, keepAlive
     context.on('close', () => profilesInUse.delete(persistent.dir));
   } else {
     browserKey = browserCacheKey(profile.browser, profile.hostMap, launch);
+    opening.set(browserKey, (opening.get(browserKey) || 0) + 1);
+    held.key = browserKey;
     const browser = await getBrowser(profile.browser, profile.hostMap, launch);
     context = await newContext(browser, profile);
   }
@@ -636,6 +727,11 @@ export async function createSession(profileInput = {}, { owned = null, keepAlive
 /** Последняя открытая или тронутая сессия каждого клиента — для sessionId: "last". */
 const lastByClient = new Map();
 
+/** Подключение закрыто: его отметка больше не нужна, а сами браузеры живут по своим срокам. */
+export function forgetClient(client) {
+  lastByClient.delete(client);
+}
+
 /**
  * sessionId: "last" — сессия этого клиента, к которой обращались последней.
  *
@@ -644,8 +740,9 @@ const lastByClient = new Map();
  * Поэтому при нескольких живых — отказ со списком, а не догадка.
  */
 export function resolveSessionId(id, client = currentClient()) {
-  if (id !== 'last') return id;
-  const mine = [...sessions.values()].filter((s) => !s.owned && s.client === client);
+  /* id участника общей вкладки - "<сессия>.<номер>", сама сессия одна на всех. */
+  if (id !== 'last') return String(id).replace(/\.\d+$/, '');
+  const mine = [...sessions.values()].filter((s) => !s.owned && isMine(s, client));
   if (mine.length === 1) return mine[0].id;
   if (!mine.length) {
     const past = lastByClient.get(client);
@@ -657,6 +754,110 @@ export function resolveSessionId(id, client = currentClient()) {
     .map((s) => `${s.id} (${safeUrl(s) || 'about:blank'})`)
     .join(', ');
   throw new Error(`sessionId: "last" неоднозначен: у подключения ${mine.length} сессий — ${ids}. Передайте id явно.`);
+}
+
+/* ── Общая вкладка ─────────────────────────────────────────────────────────── */
+
+const isMine = (session, client) => session.client === client || [...(session.members?.values() ?? [])].some((m) => m.client === client);
+
+/** Участник по id из вызова: у открывшего номер 1 и id без хвоста. */
+const memberNo = (rawId) => Number(/\.(\d+)$/.exec(String(rawId))?.[1] ?? 1);
+
+function assertMember(session, rawId) {
+  if (!session.members || rawId === 'last' || session.members.has(memberNo(rawId))) return;
+  throw new Error(`Сессия ${rawId} закрыта через browser_close: вы отключились от общей вкладки. Вернуться - browser_open с share: true.`);
+}
+
+/** Открытые вкладки того же сайта с теми же условиями просмотра, недавние первыми. */
+export function sameSiteSessions(url, profileInput) {
+  const site = originOf(url);
+  if (!site) return [];
+  const conditions = JSON.stringify(normalizeProfile(profileInput));
+  return [...sessions.values()]
+    .filter((s) => !s.owned && !s.page.isClosed() && originOf(safeUrl(s)) === site && JSON.stringify(s.profile) === conditions)
+    .sort((a, b) => b.lastUsedMs - a.lastUsedMs);
+}
+
+/** Подключить ещё одного участника. Номера не повторяются: id ушедшего не достанется новому. */
+export function joinSession(session, { keepAlive = false } = {}) {
+  session.members ??= new Map([[1, { client: session.client, seen: 0 }]]);
+  session.nextMember = (session.nextMember ?? 1) + 1;
+  session.members.set(session.nextMember, { client: currentClient(), seen: session.change?.seq ?? 0 });
+  session.lastUsedMs = Date.now();
+  if (keepAlive) {
+    session.keepAlive = true;
+    session.reopen = { ...session.reopen, keepAlive: true };
+  }
+  return { session, participantId: `${session.id}.${session.nextMember}` };
+}
+
+/** browser_close: у общей вкладки уходит один участник, закрывается она за последним. */
+export async function leaveSession(rawId) {
+  const id = resolveSessionId(rawId);
+  const session = sessions.get(id);
+  if (!session?.members) return { closed: await closeSession(id) };
+  assertMember(session, rawId);
+  session.members.delete(memberNo(rawId));
+  if (!session.members.size) return { closed: await closeSession(id) };
+  session.client = [...session.members.values()][0].client;
+  return { closed: false, left: true, participants: session.members.size, note: 'Вы отключились, вкладка осталась у других участников.' };
+}
+
+/** Инструменты, меняющие страницу и без перехода. Переход виден сам - по navSeq. */
+const CHANGES_PAGE = new Set(['browser_act', 'browser_eval', 'browser_goto', 'browser_route', 'browser_storage', 'browser_style', 'form_audit', 'interaction_audit', 'layout_stress']);
+
+/**
+ * Вызов инструмента на вкладке.
+ *
+ * Своя вкладка - как раньше, без очереди. На общей вызов ждёт все начатые до него: два клика
+ * разных агентов вперемешку дают состояние, которого не просил никто. Очередь стоит на уровне
+ * вызова, а не действия: снимок сразу после чужого клика так же неверен, как и второй клик.
+ */
+export async function inTurn(rawId, tool, who, call) {
+  const session = rawId ? peekSession(rawId) : null;
+  if (!session) return { result: await call(), shared: null };
+
+  session.running ??= new Set();
+  const before = [...session.running];
+  let finish;
+  const mine = new Promise((resolve) => {
+    finish = resolve;
+  });
+  session.running.add(mine);
+  const queuedAt = Date.now();
+  try {
+    if (session.members && before.length) await Promise.all(before);
+    const waitedMs = Date.now() - queuedAt;
+    const me = memberNo(rawId);
+    const nav = session.navSeq;
+    const change = session.change;
+    const seen = session.members?.get(me)?.seen ?? 0;
+    const result = await call();
+    if (CHANGES_PAGE.has(tool) || session.navSeq !== nav) {
+      session.change = { seq: (session.change?.seq ?? 0) + 1, by: me, client: who ?? null, tool, at: new Date().toISOString() };
+    }
+    if (!session.members) return { result, shared: null };
+    const member = session.members.get(me);
+    if (member) member.seen = session.change?.seq ?? 0;
+    const foreign = change && change.seq > seen && change.by !== me;
+    if (!foreign && waitedMs < 1000) return { result, shared: null };
+    return {
+      result,
+      shared: {
+        participants: session.members.size,
+        ...(waitedMs >= 1000 ? { waitedMs } : {}),
+        ...(foreign
+          ? {
+              changedBy: { participant: change.by, client: change.client, tool: change.tool, at: change.at },
+              note: 'С вашего прошлого вызова страницу менял другой участник: проверьте, что она в нужном вам состоянии.',
+            }
+          : {}),
+      },
+    };
+  } finally {
+    session.running.delete(mine);
+    finish();
+  }
 }
 
 /** Сессия без отметки обращения и без ошибок — для служебных пометок в ответе. */
@@ -672,6 +873,7 @@ export function getSession(rawId) {
   const id = resolveSessionId(rawId);
   const session = sessions.get(id);
   if (!session) throw sessionGone(id);
+  assertMember(session, rawId);
   if (session.client) lastByClient.set(session.client, id);
   /* Единственное место, где отмечается обращение: через getSession проходят все инструменты,
      берущие sessionId, и рассыпать отметки по ним значило бы рано или поздно забыть про одну. */
@@ -766,7 +968,8 @@ export function listSessions() {
       keepAlive: s.keepAlive,
       ...(s.persistent ? { persistent: true } : {}),
       expiresAt: expiresAt(s),
-      ...(s.client && s.client === currentClient() ? { mine: true } : {}),
+      ...(s.client && isMine(s, currentClient()) ? { mine: true } : {}),
+      ...(s.members ? { participants: s.members.size } : {}),
       owned: s.owned,
       unsupported: s.unsupported,
       injections: (s.injections || []).length,

@@ -220,7 +220,7 @@ export function renderBatches(items, { size = 5, maxPixels = 16_000_000 } = {}) 
   return batches;
 }
 
-export async function exportRender(refs, { client = getRestClient(), cacheDir = DIRS.figma, editor = null, scale, clip, parts = 'auto' } = {}) {
+export async function exportRender(refs, { client = getRestClient(), cacheDir = DIRS.figma, editor = null, scale, clip, parts = 'auto', tiles: sliced = true } = {}) {
   const runId = newRunId('figma-render');
   const dir = await runDir(runId);
   const requests = { tier1: 0 };
@@ -255,8 +255,18 @@ export async function exportRender(refs, { client = getRestClient(), cacheDir = 
         snapshot,
         scale: s,
         cached: path.join(cacheDir, group.fileKey, snapshot.version, 'renders', `${safeId(id)}@${s}x.png`),
+        /* По виду узла, а не по версии: правка в другом углу макета рендер не сбрасывает. */
+        byLook: snapshot.looks?.[id] ? path.join(cacheDir, group.fileKey, 'renders', `${safeId(id)}-${snapshot.looks[id]}@${s}x.png`) : null,
       };
     });
+    for (const item of plan) {
+      if (!item.byLook) continue;
+      if (await exists(item.byLook)) {
+        /* Отметка времени - по ней чистка кэша видит, что рендер нужен. */
+        await fs.utimes(item.byLook, new Date(), new Date()).catch(() => {});
+        item.cached = item.byLook;
+      } else if (!(await exists(item.cached))) item.cached = item.byLook;
+    }
 
     const missing = [];
     for (const item of plan) if (!(await exists(item.cached))) missing.push(item);
@@ -343,8 +353,9 @@ export async function exportRender(refs, { client = getRestClient(), cacheDir = 
         ...(clip ? {} : clipHint(item.snapshot, item.id)),
         ...(clip ? {} : oversizedHint(item.node, meta, item.scale)),
       });
-      const tiles =
-        parts === 'children' && !clip
+      const tiles = !sliced
+        ? null
+        : parts === 'children' && !clip
           ? await sliceByChildren(file, dir, base, item.snapshot, item.node, item.scale)
           : await sliceTiles(file, dir, base);
       if (tiles) {
@@ -670,20 +681,31 @@ export async function exportSvg(refs, { client = getRestClient(), cacheDir = DIR
 }
 
 /**
- * Видимое окно картинки при scaleMode CROP.
+ * Видимое окно картинки при scaleMode CROP, в пикселях исходника.
  *
- * imageTransform — это доли исходника, попавшие в рамку: [[ширина, 0, левый край], [0, высота,
- * верхний край]]. Поворот (ненулевые b и c) CSS-кадрированием не выражается — тогда null.
+ * imageTransform - это доли исходника, попавшие в рамку: [[ширина, 0, левый край], [0, высота,
+ * верхний край]]. Окно может выходить за картинку (в макете она меньше рамки или сдвинута): тогда
+ * left и top отрицательные, а width и height больше исходника. Прижимать его к краям нельзя -
+ * картинка сдвигалась и растягивалась. Поворот (ненулевые b и c) и отражение окном не
+ * выражаются - тогда null.
  */
 export function cropWindow(transform, imageWidth, imageHeight) {
   if (!transform?.[0] || !transform?.[1]) return null;
   const [[a, b, tx], [c, d, ty]] = transform;
   if (Math.abs(b) > 1e-6 || Math.abs(c) > 1e-6) return null;
-  const left = Math.max(0, Math.round(tx * imageWidth));
-  const top = Math.max(0, Math.round(ty * imageHeight));
-  const width = Math.min(imageWidth - left, Math.round(a * imageWidth));
-  const height = Math.min(imageHeight - top, Math.round(d * imageHeight));
-  return width > 0 && height > 0 ? { left, top, width, height } : null;
+  const window = {
+    left: Math.round(tx * imageWidth),
+    top: Math.round(ty * imageHeight),
+    width: Math.round(a * imageWidth),
+    height: Math.round(d * imageHeight),
+  };
+  if (window.width <= 0 || window.height <= 0) return null;
+  /* Пиксель за краем - погрешность долей, а не пустое поле в макете. */
+  for (const [at, size, full] of [['left', 'width', imageWidth], ['top', 'height', imageHeight]]) {
+    if (window[at] === -1) window[at] = 0;
+    if (window[at] + window[size] === full + 1) window[size] -= 1;
+  }
+  return window;
 }
 
 /**
@@ -695,14 +717,54 @@ export function cropWindow(transform, imageWidth, imageHeight) {
  */
 export const isCropped = (paint) => paint.scaleMode === 'CROP' || (paint.scaleMode === 'STRETCH' && Boolean(paint.transform));
 
+/** Размер исходника с учётом EXIF: снимок с телефона лежит боком, а Figma показывает его прямо. */
+async function orientedSize(input) {
+  const meta = await sharp(input).metadata();
+  const turned = (meta.orientation || 1) >= 5;
+  return { width: turned ? meta.height : meta.width, height: turned ? meta.width : meta.height, meta };
+}
+
+/**
+ * Во сколько раз от рамки в исходнике хватает пикселей. Крупнее - уже растягивание: файл 400x200
+ * приезжал как 2000x1000, мыльный и вдесятеро тяжелее.
+ */
+export function sourceScale(paint, box, width, height) {
+  const byWidth = (value) => value / box.w;
+  const byHeight = (value) => value / box.h;
+  const window = isCropped(paint) ? cropWindow(paint.transform, width, height) : null;
+  if (window) return Math.min(byWidth(window.width), byHeight(window.height));
+  if (paint.scaleMode === 'FIT') return Math.max(byWidth(width), byHeight(height));
+  return Math.min(byWidth(width), byHeight(height));
+}
+
+/** Окно, выходящее за картинку: видимая часть на своём месте, остальное прозрачно, как в Figma. */
+async function extractWindow(input, window, iw, ih, w, h) {
+  const left = Math.max(0, window.left);
+  const top = Math.max(0, window.top);
+  const right = Math.min(iw, window.left + window.width);
+  const bottom = Math.min(ih, window.top + window.height);
+  const background = { r: 0, g: 0, b: 0, alpha: 0 };
+  if (right <= left || bottom <= top) return sharp({ create: { width: w, height: h, channels: 4, background } });
+  const visible = sharp(input).autoOrient().extract({ left, top, width: right - left, height: bottom - top });
+  if (right - left === window.width && bottom - top === window.height) return visible.resize(w, h, { fit: 'fill' });
+  const kx = w / window.width;
+  const ky = h / window.height;
+  const x = Math.min(w - 1, Math.round((left - window.left) * kx));
+  const y = Math.min(h - 1, Math.round((top - window.top) * ky));
+  const pw = Math.min(w - x, Math.max(1, Math.round((right - left) * kx)));
+  const ph = Math.min(h - y, Math.max(1, Math.round((bottom - top) * ky)));
+  const part = await visible.resize(pw, ph, { fit: 'fill' }).png().toBuffer();
+  return sharp({ create: { width: w, height: h, channels: 4, background } }).composite([{ input: part, left: x, top: y }]);
+}
+
 export async function cropImageFill(input, box, paint, scale) {
-  const { width: iw, height: ih } = await sharp(input).metadata();
+  const { width: iw, height: ih } = await orientedSize(input);
   const w = Math.max(1, Math.round(box.w * scale));
   const h = Math.max(1, Math.round(box.h * scale));
-  let pipeline = sharp(input);
+  let pipeline = sharp(input).autoOrient();
   if (isCropped(paint)) {
     const window = cropWindow(paint.transform, iw, ih);
-    pipeline = window ? pipeline.extract(window).resize(w, h, { fit: 'fill' }) : pipeline.resize(w, h, { fit: 'cover' });
+    pipeline = window ? await extractWindow(input, window, iw, ih, w, h) : pipeline.resize(w, h, { fit: 'cover' });
   } else if (paint.scaleMode === 'FIT') {
     pipeline = pipeline.resize(w, h, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } });
   } else if (paint.scaleMode === 'STRETCH') {
@@ -833,9 +895,188 @@ async function orientations(group, targets, { editor, client, requests }) {
   return { out, unknown: ids.filter((id) => !out.has(id)) };
 }
 
+/**
+ * Растровые заливки узлов и их исходники в кэше - общее для original и placed.
+ * Исходник лежит по imageRef, то есть по содержимому: от версии макета он не зависит.
+ */
+async function imageSources(group, found, { client, cacheDir, editor, state, requests, withoutImages }) {
+  const targets = [];
+  for (const id of group.nodeIds) {
+    const { snapshot } = found.get(id);
+    const before = targets.length;
+    walk(snapshot, id, (node) => {
+      if (node.visible === false) return false;
+      const own = node.box ? (node.fills || []).filter((paint) => paint.kind === 'image') : [];
+      own.forEach((paint, fill) => targets.push({ node, paint, fill, fills: own.length, snapshot }));
+      return true;
+    });
+    if (targets.length === before) withoutImages.push(refOf(group.fileKey, id));
+  }
+  const original = (ref) => path.join(cacheDir, group.fileKey, 'images', ref);
+  const errors = {};
+  const needed = [];
+  for (const ref of new Set(targets.map((target) => target.paint.ref))) {
+    if (!(await exists(original(ref)))) needed.push(ref);
+  }
+  if (needed.length) {
+    await withChannels(
+      { editor, client, state, fileKey: group.fileKey },
+      async () => {
+        const res = await editor.images(group.fileKey, needed);
+        for (const ref of needed) {
+          if (res[ref]?.base64) await writeFile(original(ref), Buffer.from(res[ref].base64, 'base64'));
+          else errors[ref] = res[ref]?.error;
+        }
+      },
+      async () => {
+        const fills = await client.imageFills(group.fileKey);
+        requests.tier2 += 1;
+        const urls = fills.meta?.images ?? fills.images ?? {};
+        for (const ref of needed) {
+          if (urls[ref]) {
+            delete errors[ref];
+            await writeFile(original(ref), await client.download(urls[ref]));
+          } else {
+            errors[ref] = 'Figma не отдала файл заливки.';
+          }
+        }
+      },
+    );
+  }
+  return { targets, errors, original };
+}
+
+const EXT = { jpeg: 'jpg', svg: 'svg', heif: 'heic' };
+const percent = (value) => `${round(value * 100)}%`;
+
+/**
+ * CSS, которым исходник ставится как в макете: рамка с overflow: hidden и картинка внутри неё.
+ * Поворот кадрирования так не выразить - тогда css нет, а нужен kind: "placed".
+ */
+export function placementCss(paint, box, width, height) {
+  if (isCropped(paint)) {
+    const window = cropWindow(paint.transform, width, height);
+    if (!window) return null;
+    return {
+      wrapper: 'position:relative;overflow:hidden',
+      image: `position:absolute;max-width:none;width:${percent(width / window.width)};height:${percent(height / window.height)};left:${percent(-window.left / window.width)};top:${percent(-window.top / window.height)}`,
+    };
+  }
+  if (paint.scaleMode === 'TILE') {
+    const k = paint.scalingFactor ?? 1;
+    return { wrapper: `background-repeat:repeat;background-size:${round(width * k)}px ${round(height * k)}px` };
+  }
+  const fit = { FIT: 'contain', STRETCH: 'fill' }[paint.scaleMode] ?? 'cover';
+  return { image: `width:100%;height:100%;object-fit:${fit}` };
+}
+
+/**
+ * Исходники заливок байт в байт: тот файл, который дизайнер положил в макет, без кадрирования,
+ * пережатия и смены формата. Одна картинка в десяти местах - один файл и десять uses, у каждого
+ * свой размер рамки и CSS, которым картинка встаёт как в макете.
+ */
+export async function exportOriginals(refs, { client = getRestClient(), cacheDir = DIRS.figma, editor = null } = {}) {
+  const runId = newRunId('figma-original');
+  const dir = await runDir(runId);
+  const requests = { tier1: 0, tier2: 0 };
+  const state = {};
+  const failed = [];
+  const withoutImages = [];
+  const byRef = new Map();
+  const names = new Set();
+
+  for (const group of groupRefs(refs)) {
+    if (!group.nodeIds.length) throw new Error('Для original нужны узлы: ссылка с node-id или запись ключ:id.');
+    const { found, requests: spent } = await ensureNodes(group.fileKey, group.nodeIds, { client, cacheDir, editor });
+    addRequests(requests, spent);
+    const { targets, errors, original } = await imageSources(group, found, { client, cacheDir, editor, state, requests, withoutImages });
+
+    for (const { node, paint, snapshot } of targets) {
+      const ref = refOf(group.fileKey, node.id);
+      const source = original(paint.ref);
+      if (!(await exists(source))) {
+        failed.push({ ref, error: `Нет файла заливки ${paint.ref}: ${errors[paint.ref] || 'не выгрузился'}` });
+        continue;
+      }
+      let entry = byRef.get(paint.ref);
+      if (!entry) {
+        const { width, height, meta } = await orientedSize(source);
+        const stem = slug(node.name) || 'image';
+        const name = names.has(stem) ? `${stem}-${paint.ref.slice(0, 8)}` : stem;
+        names.add(name);
+        const file = path.join(dir, `${name}.${EXT[meta.format] || meta.format}`);
+        await fs.copyFile(source, file);
+        entry = strip({
+          name: node.name,
+          imageRef: paint.ref,
+          format: meta.format,
+          size: `${width}x${height}`,
+          bytes: (await fs.stat(file)).size,
+          frames: meta.pages > 1 ? meta.pages : undefined,
+          note:
+            (meta.orientation || 1) > 1
+              ? `Поворот записан в EXIF (${meta.orientation}): браузер его применит, а при перекодировании без него картинка ляжет боком.`
+              : undefined,
+          file: artifactRef(file),
+        });
+        /* После strip: пустой список он бы выбросил. */
+        entry.uses = [];
+        entry.dims = { width, height };
+        byRef.set(paint.ref, entry);
+      }
+      const turned = snapshot.transforms ? orientationInSnapshot(snapshot, node) : {};
+      const css = placementCss(paint, node.box, entry.dims.width, entry.dims.height);
+      entry.uses.push(
+        strip({
+          ref,
+          box: `${round(node.box.w)}x${round(node.box.h)}`,
+          scaleMode: paint.scaleMode,
+          css: css ?? undefined,
+          cssNote: css ? undefined : 'Кадрирование с поворотом или отражением: в CSS не выражается, возьмите kind: "placed".',
+          opacity: paint.opacity,
+          rotation: turned.rotation || undefined,
+          flip: turned.flip,
+        }),
+      );
+    }
+  }
+  const originals = [...byRef.values()].map(({ dims, ...entry }) => entry);
+  return strip({
+    runId,
+    originals,
+    failed,
+    withoutImages,
+    channel: state.channel,
+    editorFallback: state.fallback,
+    requests,
+    note: 'Файлы - исходники из макета без обработки. Как картинка стоит в макете - в uses[].css; готовый кадр как в макете - kind: "placed".',
+  });
+}
+
+/**
+ * Чего кадрирование исходника не передаёт.
+ *
+ * need - без рендера узла картинка неверна (поворот кадрирования, цветокоррекция); want - файл
+ * верен, но вид узла довершает CSS (скругление, прозрачность): рендер ради этого берётся, только
+ * когда он бесплатен. Рендерить можно лишь узел без детей: у фона секции в файл попали бы тексты.
+ */
+export function placedNeeds(snapshot, node, paint, size) {
+  const need = [];
+  const want = [];
+  if (isCropped(paint) && !cropWindow(paint.transform, size.width, size.height)) need.push('кадрирование с поворотом или отражением');
+  if (paint.filters) need.push('цветокоррекция заливки');
+  if (node.radius) want.push('скругление');
+  if ((node.opacity ?? 1) < 1 || (paint.opacity ?? 1) < 1) want.push('прозрачность');
+  if ((node.fills || []).length > 1) want.push('несколько заливок');
+  const leaf = !childNodes(snapshot, node).some((kid) => kid.visible !== false);
+  const siblings = snapshot.nodes[node.parent] ? childNodes(snapshot, snapshot.nodes[node.parent]) : [];
+  const mask = siblings.slice(0, siblings.indexOf(node)).findLast((kid) => kid.isMask && kid.visible !== false);
+  return { need, want, leaf, maskedBy: mask ? { mask: mask.id, parent: node.parent } : null };
+}
+
 export async function exportImages(
   refs,
-  { client = getRestClient(), cacheDir = DIRS.figma, editor = null, scales = [1, 2], applyTransform = false } = {},
+  { client = getRestClient(), cacheDir = DIRS.figma, editor = null, scales = [1, 2], applyTransform = false, upscale = false } = {},
 ) {
   const runId = newRunId('figma-images');
   const dir = await runDir(runId);
@@ -845,6 +1086,7 @@ export async function exportImages(
   const failed = [];
   const withoutImages = [];
   const byHash = new Map();
+  const byRender = [];
   let oriented = 0;
   const unknownOrientation = [];
 
@@ -853,56 +1095,13 @@ export async function exportImages(
     const { found, requests: spent } = await ensureNodes(group.fileKey, group.nodeIds, { client, cacheDir, editor });
     addRequests(requests, spent);
 
-    const targets = [];
-    for (const id of group.nodeIds) {
-      const { snapshot } = found.get(id);
-      const before = targets.length;
-      walk(snapshot, id, (node) => {
-        if (node.visible === false) return false;
-        const own = node.box ? (node.fills || []).filter((paint) => paint.kind === 'image') : [];
-        own.forEach((paint, fill) => targets.push({ node, paint, fill, fills: own.length, snapshot }));
-        return true;
-      });
-      if (targets.length === before) withoutImages.push(refOf(group.fileKey, id));
-    }
+    const { targets, errors, original } = await imageSources(group, found, { client, cacheDir, editor, state, requests, withoutImages });
     if (!targets.length) continue;
-
-    const original = (ref) => path.join(cacheDir, group.fileKey, 'images', ref);
-    const needed = [];
-    for (const ref of new Set(targets.map((target) => target.paint.ref))) {
-      if (!(await exists(original(ref)))) needed.push(ref);
-    }
-    const errors = {};
-    if (needed.length) {
-      await withChannels(
-        { editor, client, state, fileKey: group.fileKey },
-        async () => {
-          const res = await editor.images(group.fileKey, needed);
-          for (const ref of needed) {
-            if (res[ref]?.base64) await writeFile(original(ref), Buffer.from(res[ref].base64, 'base64'));
-            else errors[ref] = res[ref]?.error;
-          }
-        },
-        async () => {
-          const fills = await client.imageFills(group.fileKey);
-          requests.tier2 += 1;
-          const urls = fills.meta?.images ?? fills.images ?? {};
-          for (const ref of needed) {
-            if (urls[ref]) {
-              delete errors[ref];
-              await writeFile(original(ref), await client.download(urls[ref]));
-            } else {
-              errors[ref] = 'Figma не отдала файл заливки.';
-            }
-          }
-        },
-      );
-    }
 
     const { out: orient, unknown } = await orientations(group, targets, { editor, client, requests });
     unknownOrientation.push(...unknown.map((id) => refOf(group.fileKey, id)));
 
-    for (const { node, paint, fill, fills } of targets) {
+    for (const { node, paint, fill, fills, snapshot } of targets) {
       const ref = refOf(group.fileKey, node.id);
       const o = orient.get(node.id);
       /* Поворот картинки внутри заливки — у редактора из самого узла, у снимка из краски. */
@@ -923,8 +1122,19 @@ export async function exportImages(
         failed.push({ ref, error: `Нет файла заливки ${paint.ref}: ${errors[paint.ref] || 'не выгрузился'}` });
         continue;
       }
-      const source = await sharp(original(paint.ref)).metadata();
-      for (const s of scales) {
+      const source = await orientedSize(original(paint.ref));
+      const needs = placedNeeds(snapshot, node, paint, source);
+      const masked = needs.maskedBy
+        ? `В макете картинку обрезает маска ${needs.maskedBy.mask}: в файле обрезки нет. Вид с маской - kind: "render" по ${refOf(group.fileKey, needs.maskedBy.parent)}.`
+        : null;
+      const free = Boolean(editor && (await editor.usable(group.fileKey)));
+      if (needs.leaf && fill === 0 && (needs.need.length || (needs.want.length && free && !transform))) {
+        byRender.push({ ref, node, reasons: [...needs.need, ...needs.want], required: needs.need.length > 0, masked });
+        if (needs.need.length) continue;
+      }
+      const enough = paint.scaleMode === 'TILE' ? 1 : sourceScale(paint, node.box, source.width, source.height);
+      const wanted = [...new Set(scales.map((s) => (upscale || paint.scaleMode === 'TILE' ? s : Math.min(s, round(enough, 3)))))];
+      for (const s of wanted) {
         let buffer = await cropImageFill(original(paint.ref), node.box, paint, s);
         if (transform && applyTransform) buffer = await orientImage(buffer, { rotation: transform.rotation, flip: transform.flip, imageRotation: transform.imageRotation });
         if (transform) oriented += 1;
@@ -938,15 +1148,23 @@ export async function exportImages(
         const file = path.join(dir, imageFileName(node, s, fills > 1 ? fill : null));
         await fs.writeFile(file, buffer);
         const meta = await sharp(buffer).metadata();
-        let note;
+        const remarks = [masked];
         if (isCropped(paint) && !cropWindow(paint.transform, source.width, source.height)) {
-          note = 'Кадрирование с поворотом не выражается без трансформации: отдано заполнение по cover.';
+          remarks.push('Кадрирование с поворотом не выражается без трансформации: отдано заполнение по cover.');
         } else if (paint.scaleMode === 'TILE') {
-          note = 'Плитка: отдан исходник, повтор задаётся в CSS.';
+          remarks.push('Плитка: отдан исходник, повтор задаётся в CSS.');
+        } else if (s > enough * 1.01) {
+          remarks.push(`Файл растянут: в исходнике пикселей хватает только на масштаб ${round(enough, 2)}.`);
+        } else if (s < Math.max(...scales)) {
+          remarks.push(`Масштаб ограничен исходником (${source.width}x${source.height}): крупнее было бы растягивание.`);
         }
+        if (source.meta.pages > 1) remarks.push('Исходник анимирован, здесь только первый кадр. Анимация - kind: "original".');
+        if (needs.want.length) remarks.push(`В файле нет: ${needs.want.join(', ')} - задайте в CSS.`);
+        const note = remarks.filter(Boolean).join(' ') || undefined;
         const entry = strip({
           refs: [ref],
           name: node.name,
+          by: 'crop',
           scaleMode: paint.scaleMode,
           ...(fills > 1 ? { fill: fill + 1, fills } : {}),
           scale: s,
@@ -962,6 +1180,46 @@ export async function exportImages(
       }
     }
   }
+  /*
+   * Узлы, вид которых кадрированием не передать, рисует сама Figma. Нужные обязательно - любым
+   * каналом; довершающие (скругление, прозрачность) - только редактором, лимит REST на них не тратим.
+   */
+  if (byRender.length) {
+    const drawn = [];
+    for (const s of scales) {
+      try {
+        const res = await exportRender(byRender.map((item) => item.ref), { client, cacheDir, editor, scale: s, tiles: false });
+        addRequests(requests, res.requests);
+        state.channel ??= res.channel;
+        const byRef = new Map(res.renders.map((render) => [render.ref, render]));
+        for (const item of byRender) drawn.push({ ...byRef.get(item.ref), item, s });
+      } catch (err) {
+        for (const item of byRender) drawn.push({ item, s, error: err.message });
+      }
+    }
+    for (const { item, s, image, size, error } of drawn) {
+      if (image) {
+        /* Рендер заменяет кадрированный вариант того же узла: два файла на одно место путают. */
+        for (let i = images.length - 1; i >= 0; i -= 1) {
+          if (images[i].by === 'crop' && images[i].refs.includes(item.ref) && images[i].refs.length === 1) images.splice(i, 1);
+        }
+        images.push(
+          strip({
+            refs: [item.ref],
+            name: item.node.name,
+            by: 'render',
+            scale: s,
+            size,
+            note: [`Нарисован Figma целиком, вместе с: ${item.reasons.join(', ')}. В CSS этого не повторяйте.`, item.masked].filter(Boolean).join(' '),
+            file: image,
+          }),
+        );
+      } else if (item.required) {
+        failed.push({ ref: item.ref, error: `Без рендера узла картинка неверна (${item.reasons.join(', ')}), а рендер не получен: ${error}` });
+      }
+    }
+  }
+
   const notes = [];
   if (oriented) {
     notes.push(

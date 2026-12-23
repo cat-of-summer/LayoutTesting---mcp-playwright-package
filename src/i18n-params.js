@@ -16,7 +16,7 @@ import { LANG } from './i18n.js';
 
 const EN = {
   'opacity: 0 (reveal) — как в конечном состоянии': 'opacity: 0 (reveal) — as in the final state',
-  'Для image: применить transform узла к файлу': 'For image: apply the node transform to the file',
+  'Для placed: применить transform узла к файлу': 'For placed: apply the node transform to the file',
   'Узел: ссылка figma.com или ключ:id. Без него нужен url': 'A node: a figma.com link or key:id. Without it url is required',
   'Без figma: сколько мс снимать. По умолчанию 1500': 'Without figma: how many ms to capture. Default 1500',
   'Без figma: ширина окна, px. По умолчанию 1440': 'Without figma: window width, px. Default 1440',
@@ -264,8 +264,10 @@ const EN = {
     'ui — via the Export button of the Figma interface (render, svg), slow; auto never switches to it by itself',
   'Готовый PNG кадра вместо рендера Figma: lt://artifacts/… или http(s). Без снимка узла — только mode: "pixel" по кадру целиком':
     'A ready PNG of the frame instead of a Figma render: lt://artifacts/… or http(s). Without a node snapshot — only mode: "pixel" over the whole frame',
-  'Для upload: пути к файлам относительно рабочего каталога стенда':
-    'For upload: file paths relative to the stand working directory',
+  'Для upload: http(s), lt://artifacts/… или путь в каталоге стенда':
+    'For upload: http(s), lt://artifacts/… or a path in the stand directory',
+  'К открытой вкладке этого сайта вместо своей':
+    'Attach to an open tab of this site instead of your own',
   'Точка для click, tap, drag: от угла элемента при selector, иначе страницы. Для scroll — смещение':
     'The point for click, tap, drag: from the element corner with selector, else from the page. For scroll — the offset',
   'То же по вертикали': 'The same, vertically',
@@ -317,10 +319,10 @@ const EN = {
   'Показывать скрытые слои': 'Include hidden layers',
   'По умолчанию 200 строк outline, 60 узлов css или 100 текстов': 'Default 200 outline lines, 60 css nodes or 100 texts',
   'С какой записи продолжить: значение из подсказки note': 'Where to continue: the value from the note hint',
-  'render (по умолчанию) — PNG узла; svg — векторы и иконки; image — растровые заливки, кадрированные как в макете':
-    'render (default) — a PNG of the node; svg — vectors and icons; image — raster fills cropped as in the design',
-  'Масштаб 0.5–4. Для render по умолчанию подбирается под читаемую ширину около 1000px, для image — 1 и 2':
-    'Scale 0.5–4. For render it defaults to a readable width of about 1000px, for image to 1 and 2',
+  'render (по умолчанию); image — то же, что placed':
+    'render (default); image — same as placed',
+  'Масштаб 0.5–4. Для render по умолчанию подбирается под читаемую ширину около 1000px, для placed — 1 и 2':
+    'Scale 0.5–4. For render it defaults to a readable width of about 1000px, for placed to 1 and 2',
   'Для render: вырезать прямоугольник в координатах узла': 'For render: cut out a rectangle in node coordinates',
   'Вложить картинку в ответ. По умолчанию только ссылки': 'Embed the image in the response. Links only by default',
   'check (по умолчанию) — проверить; login — войти в редактор заново или дозавершить вход кодом; logout — забыть сохранённый вход; token — выпустить токен REST через настройки аккаунта; разрешено заранее, человека не спрашивать':
@@ -328,11 +330,15 @@ const EN = {
   'subtree (по умолчанию) — комментарии на узле и на его потомках, со ссылкой на элемент; file — все комментарии файла':
     'subtree (default) — comments on the node and on its descendants, with a link to the element; file — all comments of the file',
   'Файл или узел: ссылка figma.com или запись ключ:id': 'A file or a node: a figma.com link or a key:id entry',
-  'Начало периода: 2026-09-20 или 2026-09-20T15:30:00Z. По умолчанию семь дней назад':
-    'Start of the period: 2026-09-20 or 2026-09-20T15:30:00Z. Seven days ago by default',
+  'Начало: 2026-09-20, 2026-09-20T15:30:00Z или last — с прошлой отметки. По умолчанию семь дней назад':
+    'Start: 2026-09-20, 2026-09-20T15:30:00Z or last — since the last mark. Seven days ago by default',
+  'Поставить отметку на текущем состоянии':
+    'Put a mark on the current state',
+  'Имя отметки — имя проекта':
+    'Name of the mark — the project name',
   'Конец периода в том же виде. По умолчанию сейчас': 'End of the period in the same form. Now by default',
-  'Сравнить узел на начало и конец периода. Нужен узел; стоит два запроса tier 1, у места View/Collab — из двадцати в месяц':
-    'Compare the node at the start and the end of the period. Needs a node; costs two tier 1 requests, out of twenty a month on a View/Collab seat',
+  'Сравнить узел на начало и конец периода; без отметки — до двух запросов tier 1':
+    'Compare the node at the start and the end of the period; without a mark — up to two tier 1 requests',
   'Код двухфакторной аутентификации, если Figma его запросила': 'A two-factor authentication code, if Figma asked for one',
   'auto (по умолчанию) — редактор, если в него есть вход, иначе REST; rest и editor — только этот канал':
     'auto (default) — the editor if the stand can log into it, otherwise REST; rest and editor — that channel only',
@@ -371,7 +377,7 @@ const EN = {
   'both (по умолчанию) — и смысловое, и попиксельное; semantic — только смысловое; pixel — только попиксельное; typeface — начертание текстового узла против элемента: рядом, наложением и в числах':
     'both (default) — semantic and pixel; semantic — semantic only; pixel — pixel only; typeface — the typeface of a text node against an element: side by side, overlaid and in numbers',
   'Допуск смещения в пикселях. По умолчанию 2': 'Offset tolerance in pixels. Default 2',
-  'Не закрывать по простою; забытая дольше LT_SESSION_KEEPALIVE_IDLE_MS (2 ч) закроется сама': 'Do not close when idle; one forgotten for longer than LT_SESSION_KEEPALIVE_IDLE_MS (2 h) closes itself',
+  'Не закрывать по простою; забытая на 2 ч закроется сама': 'Do not close when idle; one forgotten for 2 h closes itself',
   'Что должно остаться на месте: сдвиг — в anchors.moved': 'What must stay in place: shifts go to anchors.moved',
   'Ждать затихания якорей, мс (1500)': 'Wait for anchors to settle, ms (1500)',
   'Шаги browser_act, открывающие модалку или меню: проверить и там. each: селектор группы (пины, табы) — каждый элемент кликается (action) по очереди, до max (12). Пауза — wait с числом мс в value':

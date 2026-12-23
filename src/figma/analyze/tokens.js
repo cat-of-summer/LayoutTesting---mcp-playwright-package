@@ -13,7 +13,7 @@
  * то же значение вбито литералом при существующей переменной Figma: на «Земском докторе» цвет
  * Color 3 привязан в 56 местах и вбит руками ещё в 27 — это и есть работа, которую выносят в токен.
  */
-import { colorCss, paintCss, round } from '../css.js';
+import { colorCss, paintCss, round, wideCss } from '../css.js';
 import { bemName, deltaE, SAME_COLOR, SIMILAR_COLOR, textStyleKey, visibleNodes } from './common.js';
 import { matchColor, matchLength } from '../project.js';
 import { findComponents } from './components.js';
@@ -30,9 +30,10 @@ function bump(map, key, ref, extra = {}) {
   return entry;
 }
 
-function addColor(map, color, kind, ref, figmaName, role = null) {
+function addColor(map, color, kind, ref, figmaName, role = null, source = null) {
   if (!color) return;
   const entry = bump(map, colorCss(color), ref, { color, kinds: {}, figma: new Set(), unbound: 0, roles: {} });
+  if (source) entry.wide ??= wideCss(source, color.a ?? 1);
   entry.kinds[kind] = (entry.kinds[kind] || 0) + 1;
   if (role) entry.roles[role] = (entry.roles[role] || 0) + 1;
   if (figmaName) entry.figma.add(figmaName);
@@ -192,12 +193,12 @@ export function collectTokens(frames, { project = null, minUses = 2 } = {}) {
 
       (node.fills || []).forEach((paint, index) => {
         const figma = named(paint.vars?.color) || named(node.vars?.fills?.[index]) || node.styles?.fill;
-        if (paint.kind === 'solid') addColor(colors, paint.color, kind, ref, figma, role);
+        if (paint.kind === 'solid') addColor(colors, paint.color, kind, ref, figma, role, paint.source);
         else if (paint.kind !== 'image' && node.box) bump(gradients, paintCss(paint, node.box), ref, { figma });
       });
       (node.strokes || []).forEach((paint, index) => {
         if (paint.kind === 'solid') {
-          addColor(colors, paint.color, 'border', ref, named(paint.vars?.color) || named(node.vars?.strokes?.[index]) || node.styles?.stroke, role);
+          addColor(colors, paint.color, 'border', ref, named(paint.vars?.color) || named(node.vars?.strokes?.[index]) || node.styles?.stroke, role, paint.source);
         }
       });
       if (node.stroke?.weight) bump(borders, `${round(node.stroke.weight)}px`, ref);
@@ -244,6 +245,7 @@ export function collectTokens(frames, { project = null, minUses = 2 } = {}) {
       const base = {
         name: colorName(entry, counters),
         value: entry.key,
+        ...(entry.wide ? { wide: entry.wide } : {}),
         uses: entry.uses,
         kinds: entry.kinds,
         ...(entry.figma.size ? { figma: [...entry.figma] } : {}),

@@ -12,7 +12,9 @@ import path from 'node:path';
 import { readFile, readdir, stat } from 'node:fs/promises';
 import { CONFIG, DIRS, BROWSERS, VIEWPORTS } from '../config.js';
 import { listRuns, pruneRuns } from '../artifacts.js';
-import { listSessions } from '../browser/pool.js';
+import { listSessions, reclaimLog } from '../browser/pool.js';
+import { memoryInfo } from '../browser/memory.js';
+import { mcpSessionStats } from '../mcp-sessions.js';
 import { gpuInfo } from '../browser/gpu.js';
 import { listProfiles } from '../browser/profiles.js';
 import { readLocalFile } from '../checks/static.js';
@@ -268,6 +270,9 @@ export async function buildStandInfo({ update, selection = resolveSelection('all
     dirs: DIRS,
     publicBaseUrl: CONFIG.publicBaseUrl,
     internalBaseUrl: CONFIG.internalBaseUrl,
+    ...(CONFIG.peerBaseUrl || CONFIG.toolchainUrl
+      ? { peers: { ...(CONFIG.peerBaseUrl ? { self: CONFIG.peerBaseUrl } : {}), ...(CONFIG.toolchainUrl ? { toolchain: CONFIG.toolchainUrl } : {}) } }
+      : {}),
     baseUrlNote:
       'publicBaseUrl — для человека снаружи. Внутри стенда проброшенного порта нет: в browser_goto подставляйте internalBaseUrl.',
     vnu: {
@@ -307,6 +312,8 @@ export async function buildStandInfo({ update, selection = resolveSelection('all
        достаточно второго подключения к тому же самому. */
     tools: toolsInfo(selection),
     sessions: listSessions(),
+    /* Кто держит память: подключения MCP, браузеры или вкладки - и что стенд уже убрал сам. */
+    memory: { ...(await memoryInfo()), mcpSessions: mcpSessionStats(), reclaimed: reclaimLog() },
   };
 }
 

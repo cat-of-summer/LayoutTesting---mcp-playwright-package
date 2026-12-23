@@ -19,7 +19,7 @@ import path from 'node:path';
 import { DIRS } from '../constants.js';
 import { colorCss, round } from './css.js';
 import { getRestClient } from './rest.js';
-import { childNodes, normalizeRestTree, safeId } from './snapshot.js';
+import { MODEL, childNodes, normalizeRestTree, safeId } from './snapshot.js';
 import { refOf, urlOf } from './url.js';
 
 const TTL_MS = 5 * 60 * 1000;
@@ -127,11 +127,47 @@ export function pickVersions(versions, { since, until = null }) {
   };
 }
 
-/** Снимок узла на версию. Версия неизменяема, поэтому кэш бессрочный. */
+/** Снимок крупнее не разбирается ради поиска узла внутри: лишняя сотня мегабайт в памяти дороже. */
+const SCAN_MAX_BYTES = 20 * 1024 * 1024;
+
+/** Узел среди снимков каталога: сначала снятый сам по себе, потом внутри более крупных кадров. */
+async function snapshotIn(dir, nodeId, accept = () => true) {
+  const own = `${safeId(nodeId)}.json`;
+  const names = (await fs.readdir(dir).catch(() => [])).filter((name) => name.endsWith('.json'));
+  for (const name of [own, ...names.filter((item) => item !== own)]) {
+    if (!names.includes(name)) continue;
+    const file = path.join(dir, name);
+    if (name !== own && (await fs.stat(file)).size > SCAN_MAX_BYTES) continue;
+    const snapshot = await readJson(file);
+    /* Снимок другой модели разложен иначе: разница с ним показала бы правки, которых не было. */
+    if (snapshot?.nodes?.[nodeId] && snapshot.model === MODEL && accept(snapshot)) return snapshot;
+  }
+  return null;
+}
+
+/**
+ * Последний снимок узла, сделанный не позже момента: figma_sync складывает их по версиям, и для
+ * разницы они бесплатны. Нужен, когда точную версию взять нечем.
+ */
+export async function storedBefore(fileKey, nodeId, moment, { cacheDir = DIRS.figma } = {}) {
+  const root = path.join(cacheDir, fileKey);
+  let best = null;
+  for (const entry of await fs.readdir(root, { withFileTypes: true }).catch(() => [])) {
+    if (!entry.isDirectory() || !/^(\d|local-)/.test(entry.name)) continue;
+    const snapshot = await snapshotIn(path.join(root, entry.name), nodeId, (item) => Date.parse(item.fetchedAt) <= moment);
+    if (snapshot && (!best || snapshot.fetchedAt > best.fetchedAt)) best = snapshot;
+  }
+  return best;
+}
+
+/**
+ * Снимок узла на версию. Версия неизменяема, поэтому кэш бессрочный. Снятое figma_sync на той же
+ * версии годится тоже - раньше история о нём не знала и платила за него запросом из двадцати.
+ */
 export async function snapshotAt(fileKey, nodeId, version, { client = getRestClient(), cacheDir = DIRS.figma } = {}) {
   const file = version ? path.join(cacheDir, fileKey, `v${version}`, `${safeId(nodeId)}.json`) : null;
   if (file) {
-    const hit = await readJson(file);
+    const hit = (await readJson(file)) ?? (await snapshotIn(path.join(cacheDir, fileKey, String(version)), nodeId));
     if (hit) return { snapshot: hit, requests: 0 };
   }
   const res = await client.fileNodes(fileKey, [nodeId], version ? { version } : {});
@@ -151,6 +187,23 @@ export async function snapshotAt(fileKey, nodeId, version, { client = getRestCli
 /* ── Разница двух снимков ─────────────────────────────────────────────────────────────── */
 
 const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+
+/*
+ * Краски - без полей, которые есть не в каждом снимке: исходное цветовое пространство знает только
+ * редактор, а масштаб плитки и цветокоррекцию прежние снимки не хранили. Их появление - не правка
+ * дизайнера; сравниваются они, когда известны обеим сторонам.
+ */
+const LATER = ['source', 'scalingFactor', 'filters', 'rotation'];
+function samePaints(a, b) {
+  if (same(a, b)) return true;
+  if ((a || []).length !== (b || []).length) return false;
+  return (a || []).every((paint, i) => {
+    const [x, y] = [{ ...paint }, { ...b[i] }];
+    for (const key of LATER) if (x[key] === undefined || y[key] === undefined) [x, y].forEach((item) => delete item[key]);
+    for (const item of [x, y]) if (item.stops) item.stops = item.stops.map(({ source, ...stop }) => stop);
+    return same(Object.entries(x).sort(), Object.entries(y).sort());
+  });
+}
 
 function paintText(paints) {
   if (!paints?.length) return 'нет';
@@ -204,8 +257,8 @@ function nodeChanges(before, after, rootBefore, rootAfter) {
     const by = b.y - (rootAfter.box?.y ?? 0);
     if (before !== rootBefore && (Math.abs(ax - bx) > 0.5 || Math.abs(ay - by) > 0.5)) put('position', `${round(ax)},${round(ay)}`, `${round(bx)},${round(by)}`);
   }
-  if (!same(before.fills, after.fills)) put('fill', paintText(before.fills), paintText(after.fills));
-  if (!same(before.strokes, after.strokes) || !same(before.stroke, after.stroke)) {
+  if (!samePaints(before.fills, after.fills)) put('fill', paintText(before.fills), paintText(after.fills));
+  if (!samePaints(before.strokes, after.strokes) || !same(before.stroke, after.stroke)) {
     put('stroke', `${paintText(before.strokes)} ${before.stroke?.weight ?? 0}px`, `${paintText(after.strokes)} ${after.stroke?.weight ?? 0}px`);
   }
   if (!same(before.radius, after.radius)) put('radius', before.radius ?? 0, after.radius ?? 0);

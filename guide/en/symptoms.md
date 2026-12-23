@@ -30,7 +30,7 @@ A quick-choice table: what you came with and what to look at it with.
 | I do not know what to export from here | the `assets` section of `figma_spec`: `plan` holds ready export lists |
 | I need an icon | `figma_export` with `kind: "svg"` on the node id |
 | The icons on the page are black | `monochrome: true` in the export answer — set the wrapper `color` from the `color` field |
-| I need a photo | `figma_export` with `kind: "image"` and `scale: 2` |
+| I need a photo | `figma_export` with `kind: "original"` (the source) or `"placed"` (the frame of the design) |
 | A shape with an image fill, a crop, a rotation | `figma_export` with `kind: "render"` |
 | The export refused: "no visible layers" | a hidden layer — repeat with hidden layers shown |
 | A heavy PNG | `image_convert` to WebP |

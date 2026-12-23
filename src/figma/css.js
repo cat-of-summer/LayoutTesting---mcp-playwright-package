@@ -32,6 +32,27 @@ export function colorCss(color) {
   return `rgba(${Math.round(color.r)}, ${Math.round(color.g)}, ${Math.round(color.b)}, ${round(a, 3)})`;
 }
 
+/** Цвет шире sRGB - функцией CSS; null, если макет задан в обычном sRGB. */
+export function wideCss(source, alpha = 1) {
+  if (!source) return null;
+  const a = alpha < 0.999 ? ` / ${round(alpha, 3)}` : '';
+  const n = (value) => round(value, 4);
+  if (source.space === 'DISPLAY_P3') return `color(display-p3 ${n(source.r)} ${n(source.g)} ${n(source.b)}${a})`;
+  if (source.space === 'OKLCH') return `oklch(${n(source.l)} ${n(source.c)} ${round(source.h, 2)}${a})`;
+  if (source.space === 'OKLAB') return `oklab(${n(source.l)} ${n(source.a)} ${n(source.b)}${a})`;
+  return null;
+}
+
+/** Поворот в 3D. Порядок фиксирован у Figma: translateZ, затем оси X, Y, Z. */
+export function transform3dCss(value) {
+  if (value?.type !== 'FIXED_ORDER') return null;
+  const parts = [
+    value.translateZ ? `translateZ(${round(value.translateZ)}px)` : null,
+    ...['X', 'Y', 'Z'].map((axis) => (value[`rotate${axis}`] ? `rotate${axis}(${round(value[`rotate${axis}`])}deg)` : null)),
+  ].filter(Boolean);
+  return parts.length ? parts.join(' ') : null;
+}
+
 function stopsCss(stops, place = (t) => t) {
   return stops.map((s) => `${colorCss(s.color)} ${round(place(s.pos) * 100)}%`).join(', ');
 }
@@ -104,7 +125,7 @@ export function paintCss(paint, box) {
       return conicGradientCss(paint, w, h);
     case 'image':
       /* STRETCH с матрицей — это кадрирование (CROP в редакторе): процентами фона оно не
-         выражается, поэтому здесь cover, а точный кадр отдаёт figma_export с kind: image. */
+         выражается, поэтому здесь cover, а точный кадр отдаёт figma_export с kind: placed. */
       return `url("figma-image:${paint.ref}") ${
         paint.scaleMode === 'STRETCH' && paint.transform ? IMAGE_FIT.CROP : IMAGE_FIT[paint.scaleMode] || IMAGE_FIT.FILL
       }`;
@@ -321,6 +342,17 @@ export function paintNotes(node) {
     if (paint.kind === 'image' && paint.opacity != null && paint.opacity < 1) {
       notes.push(`заливка-картинка с opacity ${round(paint.opacity)}: в background она не выражается — отдельный слой (<img> или ::before) с opacity`);
     }
+  }
+  const wide = [...(node.fills || []), ...(node.strokes || [])]
+    .flatMap((paint) => (paint.kind === 'solid' ? [paint] : paint.stops || []))
+    .filter((item) => item.source)
+    .map((item) => `${colorCss(item.color)} - ${wideCss(item.source, item.color?.a ?? 1)}`);
+  if (wide.length) {
+    notes.push(`цвет в макете шире sRGB: ${[...new Set(wide)].slice(0, 4).join('; ')}. Первым объявлением оставьте обычный цвет, вторым - широкий: старый браузер возьмёт первый`);
+  }
+  if (node.transform3d) {
+    const css = transform3dCss(node.transform3d);
+    notes.push(`узел повёрнут в 3D (бета Figma): ${css ? `transform: ${css}, родителю нужен perspective${node.transform3d.backfaceVisible === false ? ', backface-visibility: hidden' : ''}` : 'матрица импортирована и в CSS не раскладывается'}. Размеры и координаты в снимке - без этого поворота, сверяйте с рендером`);
   }
   if (node.isMask) notes.push('узел — маска: обрезает слои выше себя в том же родителе; в CSS это clip-path или mask-image');
   /* В Figma размытие подложки прозрачностью слоя не ослабляется, в браузере opacity гасит и

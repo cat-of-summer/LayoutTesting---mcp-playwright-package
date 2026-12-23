@@ -933,7 +933,24 @@ async function openFile(fileKey, { deadline = Date.now() + FIGMA.editorOpenMs } 
 /* Функции ниже выполняются внутри страницы редактора: из внешней области они ничего не видят. */
 
 const DUMP = async ({ ids, withCss }) => {
-  const out = { nodes: {}, notFound: [], variables: {}, css: {}, motion: {}, motionSupported: true, ancestors: {} };
+  const out = { nodes: {}, notFound: [], variables: {}, css: {}, motion: {}, motionSupported: true, ancestors: {}, geometry: {}, wide: {}, transform3d: {} };
+  /* Цвета шире sRGB: в ответе REST они уже сведены к профилю документа. */
+  const WIDE = ['DISPLAY_P3', 'OKLAB', 'OKLCH'];
+  const source = (color) => (color && color.sourceColor && WIDE.includes(color.sourceColor.space) ? { ...color.sourceColor } : null);
+  const sources = (paints) => {
+    if (!Array.isArray(paints)) return null;
+    const list = paints
+      .filter((p) => p.visible !== false && /^(SOLID|IMAGE|GRADIENT_)/.test(p.type))
+      .map((p) => (p.gradientStops ? p.gradientStops.map((s) => source(s.color)) : source(p.color)))
+      .map((v) => (Array.isArray(v) && !v.some(Boolean) ? null : v));
+    return list.some(Boolean) ? list : null;
+  };
+  /* FNV-1a по контурам: самих контуров в ответе не нужно, нужен признак, что они изменились. */
+  const shape = (paths) => {
+    let h = 0x811c9dc5;
+    for (const p of paths) for (const ch of p.data + p.windingRule) h = Math.imul(h ^ ch.charCodeAt(0), 0x01000193);
+    return (h >>> 0).toString(16) + ':' + paths.reduce((sum, p) => sum + p.data.length, 0);
+  };
   const texts = [];
   for (const id of ids) {
     const node = await figma.getNodeByIdAsync(id);
@@ -976,6 +993,18 @@ const DUMP = async ({ ids, withCss }) => {
         } catch (err) {
           out.motionSupported = String((err && err.message) || err);
         }
+      }
+      try {
+        if (live.fillGeometry && !['FRAME', 'RECTANGLE', 'TEXT', 'INSTANCE', 'COMPONENT'].includes(live.type)) {
+          const paths = [...live.fillGeometry, ...(live.strokeGeometry || [])];
+          if (paths.length) out.geometry[nid] = shape(paths);
+        }
+        const fills = sources(live.fills);
+        const strokes = sources(live.strokes);
+        if (fills || strokes) out.wide[nid] = { ...(fills ? { fills } : {}), ...(strokes ? { strokes } : {}) };
+        if (live.transform3d && live.transform3d.type !== 'NONE' && live.transform3d.visible !== false) out.transform3d[nid] = JSON.parse(JSON.stringify(live.transform3d));
+      } catch {
+        /* Свойство есть не у всех узлов и не во всех версиях редактора: снимок верен и без него. */
       }
       if (withCss && Object.keys(out.css).length < 400) {
         try {

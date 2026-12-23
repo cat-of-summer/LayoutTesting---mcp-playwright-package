@@ -29,6 +29,7 @@ import crypto from 'node:crypto';
 import { DIRS } from '../constants.js';
 import { round } from './css.js';
 import { getRestClient } from './rest.js';
+import { visualHashes } from './hash.js';
 import { readCopy } from './copies.js';
 import { noteStale } from './progress.js';
 import { groupRefs, parseFigmaRef, refOf } from './url.js';
@@ -117,6 +118,8 @@ export function normalizePaint(paint) {
       scaleMode: paint.scaleMode,
       transform: paint.imageTransform,
       rotation: paint.rotation ? round(paint.rotation) : undefined,
+      scalingFactor: paint.scaleMode === 'TILE' && paint.scalingFactor ? round(paint.scalingFactor, 4) : undefined,
+      filters: Object.values(paint.filters || {}).some(Boolean) ? paint.filters : undefined,
       opacity: opacity < 1 ? round(opacity, 3) : undefined,
       ...extra,
     });
@@ -546,8 +549,25 @@ export async function loadSnapshot(fileKey, rootId, { cacheDir = DIRS.figma } = 
 const localVersion = (ms) => `local-${new Date(ms).toISOString().slice(0, 16).replace(/[:T]/g, '-')}`;
 const isLocal = (version) => String(version || '').startsWith('local-');
 
+/**
+ * Цвет в исходном пространстве к нормализованной краске. Невидимые краски нормализация выбрасывает,
+ * и редактор отдаёт список уже без них - порядок совпадает.
+ */
+function attachSource(list, sources) {
+  (sources || []).forEach((source, i) => {
+    if (!source || !list?.[i]) return;
+    if (Array.isArray(source)) source.forEach((stop, k) => stop && list[i].stops?.[k] && (list[i].stops[k].source = stop));
+    else if (list[i].kind === 'solid') list[i].source = source;
+  });
+}
+
 /** Что редактор принёс сверх REST: CSS от Figma, анимации и значения переменных. */
 function attachExtras(snapshot, extras) {
+  for (const [id, wide] of Object.entries(extras.wide || {})) {
+    attachSource(snapshot.nodes[id]?.fills, wide.fills);
+    attachSource(snapshot.nodes[id]?.strokes, wide.strokes);
+  }
+  for (const [id, value] of Object.entries(extras.transform3d || {})) if (snapshot.nodes[id]) snapshot.nodes[id].transform3d = value;
   for (const [id, css] of Object.entries(extras.css || {})) if (snapshot.nodes[id]) snapshot.nodes[id].css = css;
   for (const [id, motion] of Object.entries(extras.motion || {})) if (snapshot.nodes[id]) snapshot.nodes[id].motion = motion;
   const variables = {};
@@ -581,6 +601,23 @@ export function pathOf(snapshot, nodeId) {
     ...(known ? {} : { pathNote: 'Родители снятого корня известны только каналу редактора: путь начинается с корня снимка.' }),
     parent: inside.length > 1 ? { id: inside[inside.length - 2].id, name: inside[inside.length - 2].name } : outside.at(-1) ?? null,
   };
+}
+
+/**
+ * Недавно снятые кадры, устаревшие вместе с версией файла.
+ *
+ * Запрос узлов стоит один tier 1, сколько бы их ни было, а у места View таких запросов двадцать в
+ * месяц. После правки макета кадры перезапрашивались по одному, и страница из шести экранов
+ * съедала треть лимита. Там, где предел минутный, лишнего не берём: ответ крупнее, а выгоды нет.
+ */
+async function staleRoots(meta, wanted, client, at, { max = 8, days = 7 } = {}) {
+  const budget = client.budget ? await client.budget().catch(() => null) : null;
+  if (!budget?.tiers?.[1]?.perMonth) return [];
+  return Object.entries(meta.roots)
+    .filter(([id, entry]) => !wanted.includes(id) && entry.version !== meta.version && at - Date.parse(entry.fetchedAt) < days * 24 * 60 * 60 * 1000)
+    .sort((a, b) => String(b[1].fetchedAt).localeCompare(String(a[1].fetchedAt)))
+    .slice(0, max)
+    .map(([id]) => id);
 }
 
 async function syncFile({ fileKey, nodeIds, wholeFile }, ctx) {
@@ -737,6 +774,8 @@ async function syncFile({ fileKey, nodeIds, wholeFile }, ctx) {
 
   if (missing.length) {
     let fetched = null;
+    /* Попутно снятые кадры: в ответ не идут, но следующий запрос по ним уже ничего не стоит. */
+    let extra = [];
     if (editorOk) {
       try {
         const dump = await editor.dump(fileKey, missing, { css: wantCss });
@@ -765,7 +804,7 @@ async function syncFile({ fileKey, nodeIds, wholeFile }, ctx) {
     if (!fetched) {
       let res;
       try {
-        res = await client.fileNodes(fileKey, missing);
+        res = await client.fileNodes(fileKey, [...missing, ...(extra = await staleRoots(meta, nodeIds, client, now()))]);
       } catch (err) {
         /* Причина отказа редактора иначе терялась: агент видел только отказ REST и шёл в редактор снова. */
         const why = out.editorFallback || (!editorOk && channel !== 'rest' && editor?.why ? await editor.why(fileKey) : null);
@@ -796,21 +835,24 @@ async function syncFile({ fileKey, nodeIds, wholeFile }, ctx) {
       }
     }
 
-    for (const id of missing) {
+    for (const id of [...missing, ...extra]) {
       const entry = fetched.entries[id];
       if (!entry?.document) {
-        notFound.push(id);
+        if (!extra.includes(id)) notFound.push(id);
         continue;
       }
       const snapshot = {
         fileKey,
         root: id,
         version: meta.version,
+        model: MODEL,
         fetchedAt: meta.checkedAt,
         channel: fetched.channel,
         nodes: normalizeRestTree(entry.document, entry),
         /* Матрицы узлов пришли: без них (REST без geometry) поворот и отражение неизвестны, а не нулевые. */
         ...(entry.document.relativeTransform ? { transforms: true } : {}),
+        /* Отпечатки вида: по ним рендер переживает смену версии, если сам узел не менялся. */
+        looks: visualHashes(entry.document, fetched.extras?.geometry),
       };
       if (fetched.extras) attachExtras(snapshot, fetched.extras);
       const rel = `${meta.version}/${safeId(id)}.json`;
@@ -898,6 +940,33 @@ function syncOnce(fileKey, ids, options) {
   }
   /* Подсевший вызов ничего не потратил: счётчик запросов принадлежит первому. */
   return job.then(() => ({ requests: null }));
+}
+
+/**
+ * Узел в нынешнем виде, а не в том, что лежит в кэше.
+ *
+ * ensureNodes отдаёт снятое, пока версия в описи прежняя, а сама опись об изменении файла не
+ * узнаёт. Поэтому сначала версия - запрос tier 3, у него нет месячного предела, - и лишь если файл
+ * правили, узел снимается заново. Без REST версию узнать неоткуда: снимает редактор.
+ */
+export async function freshNode(fileKey, nodeId, { client = getRestClient(), cacheDir = DIRS.figma, editor = null, now = () => Date.now() } = {}) {
+  const requests = { tier1: 0, tier2: 0, tier3: 0 };
+  const meta = await readMeta(fileKey, { cacheDir });
+  if (client.usable && !(await client.usable())) {
+    addRequests(requests, (await syncFigma([refOf(fileKey, nodeId)], { refresh: true, client, cacheDir, editor, now })).requests);
+  } else if (meta && !(meta.checkedAt && now() - Date.parse(meta.checkedAt) < META_TTL_MS)) {
+    const res = await client.fileMeta(fileKey);
+    requests.tier3 += 1;
+    const file = res.file || res;
+    if (file.version) meta.version = String(file.version);
+    meta.name = file.name ?? meta.name;
+    meta.lastModified = file.last_touched_at ?? meta.lastModified;
+    meta.checkedAt = new Date(now()).toISOString();
+    await writeJson(metaPath(cacheDir, fileKey), meta);
+  }
+  const { found, requests: spent, stale } = await ensureNodes(fileKey, [nodeId], { client, cacheDir, editor });
+  addRequests(requests, spent);
+  return { ...found.get(nodeId), requests, ...(stale ? { staleNote: stale[0]?.note } : {}) };
 }
 
 /** Узлы одного файла из кэша, недостающие — одним снятием. */

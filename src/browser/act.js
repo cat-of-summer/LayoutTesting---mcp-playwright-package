@@ -5,8 +5,11 @@
  * «открыть меню и проверить», повторял бы его по-своему. Один исполнитель — одинаковые правила
  * для селекторов, клавиш и координат везде.
  */
-import { stat } from 'node:fs/promises';
+import { stat, writeFile } from 'node:fs/promises';
+import path from 'node:path';
 import { resolveInRoot } from '../paths.js';
+import { artifactRef, newRunId, runDir, slug } from '../artifacts.js';
+import { loadFile } from '../media/source.js';
 import { waitForDownload } from './downloads.js';
 
 /**
@@ -581,13 +584,30 @@ async function drag(session, target, { selector, x, y, to, duration, wait }) {
  * кнопка, скрепка, зона перетаскивания — открывает системный диалог выбора, и его ловим
  * событием: без этого путь «клик по скрепке → выбор файла» проверить нечем.
  */
+/**
+ * Файл с адреса или из артефактов - на диск стенда: странице он отдаётся путём, а не буфером,
+ * у которого в playwright свой потолок. Имя сохраняется: формы проверяют расширение.
+ */
+async function remoteFile(src, index) {
+  const { buffer, name } = await loadFile(src);
+  const ext = path.extname(name);
+  const dir = await runDir(newRunId(`act-upload${index ? `-${index}` : ''}`));
+  const abs = path.join(dir, `${slug(path.basename(name, ext)).replace(/^\.+/, '') || 'file'}${ext.replace(/[^\w.]/g, '')}`);
+  await writeFile(abs, buffer);
+  return { path: artifactRef(abs).uri, from: src, abs, bytes: buffer.length };
+}
+
 async function upload(page, target, files, wait, pressed) {
   if (!files || !files.length) {
-    throw new Error('Для upload нужен files — пути к файлам относительно рабочего каталога стенда.');
+    throw new Error('Для upload нужен files — http(s)-адрес, lt://artifacts/… (файл с хоста кладёт туда POST /upload) или путь относительно рабочего каталога стенда.');
   }
 
   const picked = [];
   for (const name of files) {
+    if (/^(https?|lt):\/\//i.test(name)) {
+      picked.push(await remoteFile(name, picked.length));
+      continue;
+    }
     const abs = resolveInRoot(name);
     const info = await stat(abs).catch(() => null);
     if (!info || !info.isFile()) throw new Error(`Файла ${name} нет в рабочем каталоге стенда.`);

@@ -1,0 +1,28 @@
+/**
+ * Доступ к /mcp и /upload.
+ *
+ * По умолчанию проверок нет: стенд слушает 127.0.0.1, а токен пришлось бы вписывать каждому
+ * клиенту. Они нужны, когда порт открыт в сеть или рядом стоят чужие контейнеры. Origin
+ * защищает от другого: страница в браузере человека может слать запросы на локальный стенд, и
+ * отличает её только этот заголовок - обычные MCP-клиенты его не присылают.
+ */
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { CONFIG } from './config.js';
+
+const digest = (value) => createHash('sha256').update(String(value)).digest();
+
+/** null - пускать; иначе { status, message, headers } для ответа. */
+export function accessDenied(headers, { token = CONFIG.mcpToken, origins = CONFIG.allowedOrigins } = {}) {
+  if (origins.length && headers.origin && !origins.includes(String(headers.origin).replace(/\/+$/, ''))) {
+    return { status: 403, message: 'Origin не разрешён: список задаёт LT_ALLOWED_ORIGINS в .env стенда.', headers: {} };
+  }
+  if (!token) return null;
+  const given = /^Bearer\s+(.+)$/i.exec(headers.authorization || '')?.[1]?.trim() ?? '';
+  /* Сравниваются отпечатки: у них одна длина, и время ответа о токене ничего не говорит. */
+  if (timingSafeEqual(digest(given), digest(token))) return null;
+  return {
+    status: 401,
+    message: 'Нужен заголовок Authorization: Bearer <LT_MCP_TOKEN из .env стенда>.',
+    headers: { 'WWW-Authenticate': 'Bearer' },
+  };
+}

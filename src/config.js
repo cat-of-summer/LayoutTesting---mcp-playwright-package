@@ -31,6 +31,12 @@ export const CONFIG = {
    * он получает ECONNREFUSED — открыть собственный артефакт нечем.
    */
   internalBaseUrl: (process.env.INTERNAL_BASE_URL || 'http://127.0.0.1').replace(/\/+$/, ''),
+  /* Адреса соседних контейнеров. Пусто - стенд работает сам по себе и о соседях не говорит. */
+  peerBaseUrl: (process.env.LT_PEER_BASE_URL || '').trim().replace(/\/+$/, ''),
+  toolchainUrl: (process.env.LT_TOOLCHAIN_URL || '').trim().replace(/\/+$/, ''),
+  /* Доступ к /mcp и /upload: Bearer-токен и список Origin. Пусто - без проверки. */
+  mcpToken: (process.env.LT_MCP_TOKEN || '').trim(),
+  allowedOrigins: (process.env.LT_ALLOWED_ORIGINS || '').split(',').map((item) => item.trim().replace(/\/+$/, '')).filter(Boolean),
   vnuUrl: (process.env.VNU_URL || 'http://vnu_layout:8888').replace(/\/+$/, ''),
   /**
    * Lighthouse и pa11y запускают браузер сами. Спрашиваем путь у Playwright:
@@ -66,6 +72,14 @@ export const CONFIG = {
      вытесняют под новую. Ноль — старое поведение: возраст от создания, вытеснение по LRU. */
   sessionActiveMs: Number(process.env.LT_SESSION_ACTIVE_MS ?? 10 * 60 * 1000),
   sessionSweepMs: Number(process.env.LT_SESSION_SWEEP_MS || 60 * 1000),
+  /* Базовый браузер без сессий закрывается через столько мс: старт стоит секунд, а простаивающие
+     firefox и webkit держат сотни мегабайт сутками. 0 - не закрывать. */
+  browserIdleMs: Number(process.env.LT_BROWSER_IDLE_MS ?? 10 * 60 * 1000),
+  /* Порог памяти стенда, МБ: выше него закрывается простаивающее. null - 60% памяти, 0 - выключен. */
+  memorySoftMb: process.env.LT_MEMORY_SOFT_MB ? Number(process.env.LT_MEMORY_SOFT_MB) : null,
+  /* Подключения MCP: простой, после которого стенд отпускает подключение сам, и потолок числа. */
+  mcpIdleMs: Number(process.env.LT_MCP_IDLE_MS ?? 2 * 60 * 60 * 1000),
+  mcpMaxSessions: Number(process.env.LT_MCP_MAX_SESSIONS ?? 100),
   defaultTimeout: Number(process.env.DEFAULT_TIMEOUT || 30000),
   /* Потолок времени browser_eval по urls: меньше типичного таймаута клиента (5 мин), чтобы
      вместо обрыва без ответа вернуть снятые страницы и список оставшихся. */

@@ -94,11 +94,17 @@ async function fromArtifacts(src) {
   return { buffer: await fs.readFile(abs), name: path.basename(abs), from: src };
 }
 
+/** Файл любого формата по адресу или из артефактов: { buffer, name, from }. */
+export async function loadFile(src) {
+  const value = String(src ?? '').trim();
+  if (!value) throw new SourceError('Пустой src.');
+  return /^https?:\/\//i.test(value) ? fromUrl(value) : fromArtifacts(value);
+}
+
 /** Исходник по строке src: http(s)-адрес, lt://artifacts/… или путь внутри артефактов. */
 export async function loadSource(src) {
   const value = String(src ?? '').trim();
-  if (!value) throw new SourceError('Пустой src.');
-  const loaded = /^https?:\/\//i.test(value) ? await fromUrl(value) : await fromArtifacts(value);
+  const loaded = await loadFile(value);
   const meta = await imageMeta(loaded.buffer, value);
   return { ...loaded, meta };
 }
